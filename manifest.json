@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "omaremote",
+  "name": "OmaRemote",
+  "version": "0.2.1",
+  "author": "OmaRemote contributors",
+  "license": "MIT",
+  "description": "Toggle remote shares (sshfs + SMB), mount or unmount them all, and manage SSH hosts.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "src-0-2-1/Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "OmaRemote",
+    "description": "Toggle remote shares (sshfs + SMB), mount or unmount them all, and manage SSH hosts.",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

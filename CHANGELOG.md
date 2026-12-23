@@ -1,0 +1,31 @@
+# Changelog
+
+## 0.2.1 (2026-12-23)
+
+Security hardening.
+
+- **Saved SMB passwords are tied to their target.** Each saved password records the host, share, username and domain it belongs to. Editing a share and changing any of those removes the saved password unless a new one is entered, and mounting refuses to send a saved password that belongs to a different target. Passwords saved by 0.2.0 or earlier have no recorded target, so they are not sent; save the password again once after updating. The Edit sheet says when a change will remove the saved password.
+- **Private folders stay private.** The config, credentials and state folders are checked without following symlinks (must be a real folder owned by you) and set to mode 0700 on every write, including folders that already existed with looser permissions. Symlinked folders are refused.
+- **Mount folders cannot escape `~/mnt` through symlinks.** Every existing folder on the way to a mount point is checked, and a symlinked folder under `~/mnt` is refused. The check runs again right before mount folders or links are created.
+- **Credential, config and state files are read safely.** They are opened without following symlinks and must be regular files owned by you.
+- **No password on the command line.** The legacy `--password VALUE` option is removed; use `--password-stdin`.
+- **No line breaks in saved credentials.** Passwords, usernames and domains containing `\r` or `\n` are rejected, so extra `key=value` lines cannot be injected.
+- **SMB prompt order.** When a share has a username but no domain, `gio mount` asks for the domain before the password. The helper now sends an empty domain line first so the password is read as the password.
+- **Panel:** the password field is cleared when the sheet closes, after saving, and when the popup closes; finished and queued jobs no longer keep the password.
+- QML moved to `src-0-2-1/` so it reloads without restarting the shell.
+
+## 0.2.0 (2026-12-23)
+
+Ground-up popup redesign.
+
+- **Bar pill states**: Idle (`0`), Active (green count + dot), Busy (spinner), Attention (red `!`). The tooltip says why, and attention takes priority over busy, which takes priority over active. Left-click opens the popup and right-click refreshes, as before.
+- **Shares tab**: live status header (`2 of 4 mounted · 1 error`), refresh, and `+ Add`. A segmented `Shares (n)` | `SSH Hosts (n)` switch opens on Shares when shares exist. Each share card has a status dot, an `SMB`/`SSHFS` chip, a mount switch, a quick action (open folder, edit, or retry), and a `⋮` menu (Open folder, Copy mount path, Edit, Remove with inline confirm).
+- **Mount all / Unmount all** footer buttons and keyboard hints.
+- **SSH Hosts tab**: fuzzy search, `Managed` vs `SSH config` chips, a one-click **Terminal** button, and a `⋮` menu (Open files over SFTP, Copy public key with inline "Public key copied", Edit/Remove for managed hosts).
+- **Add/Edit share and host sheets** inside the popup. They have an SSHFS/SMB toggle, labeled fields, the `~/mnt/<name>` hint, an optional SMB user and password with a show/hide eye (saved per share at mode 0600), an Advanced domain field, a live URI preview, and Delete / Cancel / Save.
+- **Inline error cards** give a plain-language reason (Host unreachable, SSH key not accepted, Password needed, and others) with **Retry**, plus **Details** you can expand and copy. Failures are remembered in `$XDG_RUNTIME_DIR/omaremote/state.json` (mode 0600) until a retry or unmount.
+- **One-time setup card** appears when sshfs, gvfs-smb, gio, or wl-clipboard is missing, with **Install in terminal**, **Copy**, and **Recheck**. The other protocol keeps working.
+- **Empty state** with **Add your first share**.
+- Helper: new `status`, `tools`, `version`, `shares mount-all`, and `shares unmount-all` commands. New `--password-stdin` option (the UI never puts a password in argv) and `--clear-password`. QML moved to `src-0-2-0c/` so it hot-reloads without restarting Quickshell. 0.1.22 QML is kept in `legacy/0.1.22/`.
+- Kept from 0.1.22: GUI display/session environment for the file manager, PATH/env hardening, and every keyboard shortcut (Ctrl+Enter files, Ctrl+K copy key, Shift+Enter edit).
+- Tests: `python3 -m unittest discover -s tests -v`.
