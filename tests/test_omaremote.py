@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the OmaRemote 0.2.1 helper (bin/omaremote).
+"""Unit tests for the OmaRemote 0.3.0 helper (bin/omaremote).
 
 Run: python3 -m unittest discover -s tests -v
 Every test runs against a throwaway HOME/runtime dir; nothing touches the real
@@ -49,6 +49,7 @@ class HelperCase(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {}, clear=False)
         self.env.start()
         os.environ.pop("XDG_CONFIG_HOME", None)
+        os.environ.pop("XDG_DATA_HOME", None)
         self.m = load_helper()
         self.m.home = lambda: self.home
         self.m.runtime_dir = lambda: self.run_dir
@@ -106,7 +107,7 @@ class StatusTests(HelperCase):
         code, data = self.run_cli("status")
         self.assertEqual(code, 0)
         self.assertTrue(data["ok"])
-        self.assertEqual(data["version"], "0.2.1")
+        self.assertEqual(data["version"], "0.3.0")
         self.assertEqual(data["shares"], [])
         self.assertEqual(data["setup"], [])
         self.assertEqual(set(data["tools"]), {"sshfs", "gio", "gvfsSmb", "wlCopy"})
@@ -126,7 +127,7 @@ class StatusTests(HelperCase):
 
     def test_version_command(self):
         code, data = self.run_cli("version")
-        self.assertEqual((code, data["version"]), (0, "0.2.1"))
+        self.assertEqual((code, data["version"]), (0, "0.3.0"))
 
     def test_bad_config_reported_not_crash(self):
         cfg = self.home / ".config" / "omaremote"
@@ -384,14 +385,14 @@ class ToolsAndSetupTests(HelperCase):
 
 class HostTests(HelperCase):
     def test_add_update_remove_managed_host(self):
-        code, data = self.run_cli("hosts", "add", "--alias", "dev-box", "--hostname", "192.0.2.12",
+        code, data = self.run_cli("hosts", "add", "--alias", "dev-box", "--hostname", "192.0.3.02",
                                   "--user", "devuser", "--identity", "~/.ssh/id_ed25519")
         self.assertEqual(code, 0, data)
         _, status = self.run_cli("status")
         host = status["hosts"][0]
         self.assertEqual((host["alias"], host["managed"], host["user"]), ("dev-box", True, "devuser"))
         code, data = self.run_cli("hosts", "update", "--alias", "dev-box", "--new-alias", "dev",
-                                  "--hostname", "192.0.2.13", "--user", "devuser")
+                                  "--hostname", "192.0.3.03", "--user", "devuser")
         self.assertEqual(code, 0, data)
         _, status = self.run_cli("status")
         self.assertEqual([h["alias"] for h in status["hosts"]], ["dev"])
@@ -412,7 +413,7 @@ class HostTests(HelperCase):
 
 
 class QmlSafetyTests(unittest.TestCase):
-    """Static checks on the 0.2.1 QML: no shell interpolation, no password argv."""
+    """Static checks on the 0.3.0 QML: no shell interpolation, no password argv."""
 
     def setUp(self):
         manifest = json.loads((ROOT / "manifest.json").read_text())
@@ -420,8 +421,8 @@ class QmlSafetyTests(unittest.TestCase):
         self.qml = (ROOT / manifest["entryPoints"]["barWidget"]).read_text()
 
     def test_manifest_points_at_versioned_dir(self):
-        self.assertEqual(self.manifest["version"], "0.2.1")
-        self.assertEqual(self.manifest["entryPoints"]["barWidget"], "src-0-2-1/Panel.qml")
+        self.assertEqual(self.manifest["version"], "0.3.0")
+        self.assertEqual(self.manifest["entryPoints"]["barWidget"], "src-0-3-0/Panel.qml")
 
     def test_password_goes_over_stdin(self):
         self.assertIn('"--password-stdin"', self.qml)

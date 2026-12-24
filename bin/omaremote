@@ -22,7 +22,7 @@ from typing import Any, Iterator
 from urllib.parse import quote
 
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 WILDCARD_CHARS = "*?!["
 DISPLAY_KEYS = {"hostname", "user", "port", "proxyjump", "identityfile"}
 ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -320,6 +320,11 @@ def read_private_text(path: Path) -> str | None:
     path is refused (O_NOFOLLOW).
     """
     path = Path(path)
+    # O_NOFOLLOW only protects the last component; a symlinked parent folder
+    # (for example a symlinked credentials/ folder) would still be followed.
+    parent_st = _lstat(path.parent)
+    if parent_st is not None and stat.S_ISLNK(parent_st.st_mode):
+        raise UserError(f"refusing symlinked folder: {path.parent}")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
@@ -442,6 +447,29 @@ def validate_token(value: str, label: str, allow_empty: bool = False) -> str:
     if any(ch in value for ch in "\n\r\0\t ") or len(value) > 256:
         raise UserError(f"invalid {label}")
     return value
+
+
+SMB_HOST_RE = re.compile(
+    r"^(?:"
+    r"\[[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?\]"          # bracketed IPv6, optional zone
+    r"|[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"          # hostname or IPv4
+    r")$"
+)
+
+
+def validate_smb_host(value: str) -> str:
+    """SMB host: a hostname, an IPv4 address or a bracketed IPv6 address.
+
+    Rejects characters that change how the smb:// URI is parsed (@, /, ?, #,
+    :, spaces) so a host cannot smuggle in another user, path or query.
+    """
+    host = validate_token(value, "SMB host")
+    if len(host) > 255 or not SMB_HOST_RE.match(host):
+        raise UserError(
+            "invalid SMB host: use a hostname, an IPv4 address or a bracketed IPv6 address "
+            "(no @, /, ?, # or spaces)"
+        )
+    return host
 
 
 def validate_path_token(value: str, label: str) -> str:
@@ -719,6 +747,9 @@ def validate_mount_point(value: str | None, name: str) -> str:
     parts = rel.parts
     if not parts:
         raise UserError("mount point must be a subdirectory of ~/mnt")
+    root_st = _lstat(lexical_root)
+    if root_st is not None and stat.S_ISLNK(root_st.st_mode):
+        raise UserError("~/mnt must not be a symlink")
     if any(part in {"..", "."} for part in parts):
         raise UserError("mount point must be under ~/mnt")
 
@@ -930,7 +961,7 @@ def toggle_sshfs(share: dict[str, Any], turn_on: bool) -> None:
 
 
 def smb_uri(share: dict[str, Any], username: str | None = None, domain: str | None = None) -> str:
-    host = validate_token(str(share.get("host") or ""), "SMB host")
+    host = validate_smb_host(str(share.get("host") or ""))
     name = validate_token(str(share.get("share") or ""), "SMB share")
     user = str(share.get("username") or "").strip() if username is None else username.strip()
     dom = str(share.get("domain") or "").strip() if domain is None else domain.strip()
@@ -1536,6 +1567,7 @@ def command_hosts_files(args: argparse.Namespace) -> int:
     open_local = home_local or local_root
     open_uri = home_uri or uri
     launch_files(open_uri, open_local)
+    record_recent_host(alias)
     return ok(opened=open_local or open_uri, uri=open_uri, alias=alias)
 
 
@@ -1676,7 +1708,7 @@ def command_shares_add(args: argparse.Namespace) -> int:
         validate_path_token(identity, "identity")
         share["identityFile"] = identity
     else:
-        share["host"] = validate_token(args.host, "host")
+        share["host"] = validate_smb_host(args.host)
         share["share"] = validate_token(args.share, "share")
         share["username"] = validate_token(args.username or "", "username", allow_empty=True)
         share["domain"] = validate_token(args.domain or "", "domain", allow_empty=True)
@@ -1755,7 +1787,8 @@ def command_shares_update(args: argparse.Namespace) -> int:
     else:
         host = args.host or existing.get("host")
         smb_share = args.share or existing.get("share")
-        share["host"] = validate_token(host, "host")
+        host = args.host or existing.get("host")
+        share["host"] = validate_smb_host(host)
         share["share"] = validate_token(smb_share, "share")
         if args.username is None:
             share["username"] = validate_token(
@@ -1944,7 +1977,7 @@ def record_share_error(name: str, message: str) -> None:
     data["errors"][str(name)] = {"message": str(message)[:1000], "at": int(time.time())}
     try:
         save_state(data)
-    except OSError:
+    except (OSError, UserError):
         pass
 
 
@@ -1954,7 +1987,7 @@ def clear_share_error(name: str) -> None:
         del data["errors"][str(name)]
         try:
             save_state(data)
-        except OSError:
+        except (OSError, UserError):
             pass
 
 
@@ -2163,6 +2196,833 @@ def command_status(args: argparse.Namespace) -> int:
         setup=setup_items(tools),
     )
 
+# ---------------------------------------------------------------------------
+# 0.3.0: Folio file manager integration (sidebar sections + Share > Upload To).
+#
+# Folio reads plugins from ~/.local/share/folio/plugins/<id>/. One Folio plugin
+# has exactly one sidebar section, so the split layout uses two plugin folders:
+#   omaremote/      -> "Remote Shares"
+#   omaremote-ssh/  -> "SSH Hosts"
+# Folio orders plugin sections by id, so "omaremote" sorts before
+# "omaremote-ssh" and Remote Shares appears above SSH Hosts.
+#
+# Folio skips a plugin folder, manifest or command that is writable by group or
+# others, so everything is written 0700 (folders, commands) or 0600 (files).
+# Polls only read local files (config, ~/.ssh/config, the mount table, the gvfs
+# folder listing); they never touch the network.
+#
+# Folio limitation: a Folio section and its view list the same items, so in the
+# capped SSH modes the All SSH Hosts view shows the same capped set as the
+# sidebar. The row Folio adds for the view at the end of the SSH Hosts section
+# is the overflow row (labelled "All SSH Hosts", with the item count).
+# ---------------------------------------------------------------------------
+
+FOLIO_MARKER = ".omaremote-plugin"
+FOLIO_SHARES_ID = "omaremote"
+FOLIO_SSH_ID = "omaremote-ssh"
+FOLIO_PLUGIN_IDS = (FOLIO_SHARES_ID, FOLIO_SSH_ID)
+FOLIO_SSH_MODES = ("pinned-recent", "pinned", "all")
+FOLIO_SIDEBAR_CAP = 8
+FOLIO_NO_PINS_CAP = 6
+FOLIO_RECENT_KEEP = 20
+FOLIO_DEFAULTS: dict[str, Any] = {
+    "enabled": False,
+    "shares_enabled": True,
+    "ssh_mode": "pinned-recent",
+    "pinned": [],
+    "recent": [],
+}
+
+
+def xdg_data_home() -> Path:
+    """Data root: ~/.local/share, or XDG_DATA_HOME only if it resolves under $HOME."""
+    raw = os.environ.get("XDG_DATA_HOME")
+    if not raw:
+        return home() / ".local" / "share"
+    candidate = Path(os.path.expanduser(raw))
+    try:
+        resolved = candidate.resolve()
+    except OSError as exc:
+        raise UserError(f"invalid XDG_DATA_HOME: {exc}") from exc
+    if not _is_under(resolved, home()):
+        raise UserError("XDG_DATA_HOME must resolve under the user home directory")
+    return resolved
+
+
+def folio_plugins_dir() -> Path:
+    return xdg_data_home() / "folio" / "plugins"
+
+
+def folio_config_path() -> Path:
+    return config_dir() / "folio.json"
+
+
+def folio_installed() -> bool:
+    """Folio counts as installed when folio is on PATH or /usr/share/folio exists."""
+    for directory in TRUSTED_BIN_DIRS:
+        candidate = os.path.join(directory, "folio")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return True
+    return Path("/usr/share/folio").is_dir()
+
+
+def _check_owned_dir(path: Path, label: str) -> os.stat_result | None:
+    """lstat path: None if missing; refuse symlinks, non-directories, other owners."""
+    st = _lstat(path)
+    if st is None:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        raise UserError(f"refusing symlinked {label}: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise UserError(f"{label} is not a directory: {path}")
+    if st.st_uid != os.getuid():
+        raise UserError(f"{label} is not owned by you: {path}")
+    return st
+
+
+def _ensure_owned_dir(path: Path, label: str) -> Path:
+    """Create path if missing (0700) without changing an existing folder's mode."""
+    if _check_owned_dir(path, label) is None:
+        parent = path.parent
+        if parent != path and _lstat(parent) is None:
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        if _check_owned_dir(path, label) is None:
+            raise UserError(f"could not create {label}: {path}")
+    return path
+
+
+def _folio_chain(create: bool) -> Path | None:
+    """Check (and optionally create) <data>/folio and <data>/folio/plugins.
+
+    Every component is checked with lstat: a symlink or a folder owned by
+    someone else is refused. Existing folder modes are left alone.
+    """
+    data = xdg_data_home()
+    folio_dir = data / "folio"
+    plugins = folio_dir / "plugins"
+    if create:
+        _ensure_owned_dir(data, "data folder")
+        _ensure_owned_dir(folio_dir, "Folio data folder")
+        _ensure_owned_dir(plugins, "Folio plugins folder")
+        return plugins
+    for path, label in ((data, "data folder"), (folio_dir, "Folio data folder"),
+                        (plugins, "Folio plugins folder")):
+        if _check_owned_dir(path, label) is None:
+            return None
+    return plugins
+
+
+def _read_marker(plugin_dir: Path) -> bool:
+    try:
+        text = read_private_text(plugin_dir / FOLIO_MARKER)
+    except UserError:
+        return False
+    return bool(text and text.startswith("OmaRemote Folio plugin"))
+
+
+def _plugin_state(plugin_id: str) -> dict[str, Any]:
+    """Installed / created-by-OmaRemote / permissions-ok for one plugin folder."""
+    info: dict[str, Any] = {"id": plugin_id, "installed": False, "ours": False,
+                            "permissionsOk": False,
+                            "path": str(folio_plugins_dir() / plugin_id)}
+    plugins = _folio_chain(create=False)
+    if plugins is None:
+        return info
+    folder = plugins / plugin_id
+    st = _lstat(folder)
+    if st is None:
+        return info
+    info["installed"] = True
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return info
+    info["ours"] = _read_marker(folder)
+    ok_perms = stat.S_IMODE(st.st_mode) & 0o022 == 0
+    try:
+        entries = sorted(os.listdir(folder))
+    except OSError:
+        entries = []
+        ok_perms = False
+    for entry in entries:
+        est = _lstat(folder / entry)
+        if est is None or stat.S_ISLNK(est.st_mode) or est.st_uid != os.getuid():
+            ok_perms = False
+            continue
+        if stat.S_IMODE(est.st_mode) & 0o022:
+            ok_perms = False
+    info["permissionsOk"] = bool(ok_perms and (folder / "manifest.json").is_file())
+    return info
+
+
+def load_folio_config() -> dict[str, Any]:
+    data: dict[str, Any] = dict(FOLIO_DEFAULTS)
+    data["pinned"] = []
+    data["recent"] = []
+    path = folio_config_path()
+    raw = read_private_text(path)
+    if raw is None:
+        return data
+    try:
+        stored = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise UserError(f"Could not read {path}: {exc}") from exc
+    if not isinstance(stored, dict):
+        raise UserError("folio.json must be an object")
+    data["enabled"] = bool(stored.get("enabled", False))
+    data["shares_enabled"] = bool(stored.get("shares_enabled", True))
+    mode = str(stored.get("ssh_mode") or "pinned-recent")
+    data["ssh_mode"] = mode if mode in FOLIO_SSH_MODES else "pinned-recent"
+    for key in ("pinned", "recent"):
+        values = stored.get(key, [])
+        clean: list[str] = []
+        if isinstance(values, list):
+            for value in values:
+                if isinstance(value, str) and ALIAS_RE.match(value) and value not in clean:
+                    clean.append(value)
+        data[key] = clean
+    return data
+
+
+def save_folio_config(data: dict[str, Any]) -> None:
+    ensure_private_dir(config_dir())
+    payload = {
+        "enabled": bool(data.get("enabled", False)),
+        "shares_enabled": bool(data.get("shares_enabled", True)),
+        "ssh_mode": data.get("ssh_mode", "pinned-recent"),
+        "pinned": list(data.get("pinned", [])),
+        "recent": list(data.get("recent", []))[:FOLIO_RECENT_KEEP],
+    }
+    atomic_write(folio_config_path(), json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                 mode=0o600)
+
+
+def record_recent_host(alias: str) -> None:
+    """Remember a host opened from OmaRemote (most recent first). Never fails the caller."""
+    try:
+        data = load_folio_config()
+        data["recent"] = ([alias] + [a for a in data["recent"] if a != alias])[:FOLIO_RECENT_KEEP]
+        save_folio_config(data)
+    except (UserError, OSError):
+        pass
+
+
+def _helper_path() -> str:
+    return os.path.realpath(os.path.abspath(__file__))
+
+
+def _wrapper_text(args: list[str]) -> str:
+    helper = _helper_path()
+    if any(ch in helper for ch in "\n\r\0"):
+        raise UserError("helper path is not safe")
+    quoted = " ".join(shlex.quote(part) for part in [helper, "folio", *args])
+    return (
+        "#!/bin/sh\n"
+        "# OmaRemote Folio plugin command. Written by: omaremote folio enable\n"
+        'exec /usr/bin/python3 ' + quoted + ' "$@"\n'
+    )
+
+
+def _shares_manifest() -> dict[str, Any]:
+    manifest: dict[str, Any] = {
+        "folio": 1,
+        "requires": ["gio"],
+        "poll": {"command": ["./shares"], "every": 15},
+        "section": {"title": "Remote Shares"},
+        "actions": [
+            {"id": "upload", "label": "Upload To", "menu": "share", "to": "items",
+             "command": ["./upload"], "busy": "Uploading to %1…"}
+        ],
+    }
+    return manifest
+
+
+def _ssh_manifest() -> dict[str, Any]:
+    manifest: dict[str, Any] = {
+        "folio": 1,
+        "requires": ["gio"],
+        "poll": {"command": ["./hosts"], "every": 15},
+        "section": {"title": "SSH Hosts"},
+        "actions": [
+            {"id": "upload", "label": "Upload To", "menu": "share", "to": "items",
+             "command": ["./upload"], "busy": "Uploading to %1…"}
+        ],
+    }
+    # The row Folio adds at the end of the section for its view is the
+    # "more SSH hosts" overflow row; it opens the All SSH Hosts view.
+    manifest["view"] = {"title": "All SSH Hosts", "label": "All SSH Hosts", "icon": "peer",
+                        "empty": "No SSH hosts"}
+    return manifest
+
+
+def _write_plugin_file(folder: Path, name: str, text: str, mode: int) -> None:
+    path = folder / name
+    st = _lstat(path)
+    if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
+        raise UserError(f"refusing to replace non-regular plugin file: {path}")
+    atomic_write(path, text, mode=mode)
+    os.chmod(path, mode, follow_symlinks=False)
+
+
+def _install_plugin(plugins: Path, plugin_id: str, manifest: dict[str, Any],
+                    commands: dict[str, list[str]]) -> Path:
+    folder = plugins / plugin_id
+    st = _lstat(folder)
+    if st is not None and not _read_marker(folder):
+        raise UserError(f"{folder} already exists and was not created by OmaRemote; not touching it")
+    ensure_private_dir(folder)
+    _write_plugin_file(folder, FOLIO_MARKER,
+                       "OmaRemote Folio plugin (safe to remove with: omaremote folio disable)\n", 0o600)
+    _write_plugin_file(folder, "manifest.json",
+                       json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", 0o600)
+    for name, args in commands.items():
+        _write_plugin_file(folder, name, _wrapper_text(args), 0o700)
+    return folder
+
+
+def _remove_plugin(plugin_id: str) -> bool:
+    """Remove one plugin folder, only if OmaRemote created it (marker present)."""
+    plugins = _folio_chain(create=False)
+    if plugins is None:
+        return False
+    folder = plugins / plugin_id
+    st = _lstat(folder)
+    if st is None:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise UserError(f"refusing to remove {folder}: not a real folder")
+    if st.st_uid != os.getuid() or not _read_marker(folder):
+        return False
+    entries = os.listdir(folder)
+    for entry in entries:
+        est = _lstat(folder / entry)
+        if est is not None and stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+            raise UserError(f"unexpected folder inside {folder}; not removing")
+    for entry in entries:
+        os.unlink(folder / entry)
+    os.rmdir(folder)
+    return True
+
+
+def sync_folio_plugins(data: dict[str, Any]) -> None:
+    """Install or remove plugin folders to match the saved settings."""
+    if not data.get("enabled"):
+        for plugin_id in FOLIO_PLUGIN_IDS:
+            _remove_plugin(plugin_id)
+        return
+    plugins = _folio_chain(create=True)
+    if plugins is None:
+        raise UserError("could not prepare the Folio plugins folder")
+    shares_on = bool(data.get("shares_enabled", True))
+    if shares_on:
+        _install_plugin(plugins, FOLIO_SHARES_ID, _shares_manifest(), {
+            "shares": ["shares"],
+            "open-share": ["open-share"],
+            "upload": ["upload"],
+        })
+    else:
+        _remove_plugin(FOLIO_SHARES_ID)
+    _install_plugin(plugins, FOLIO_SSH_ID, _ssh_manifest(), {"hosts": ["ssh"], "upload": ["upload"]})
+
+
+def _known_aliases() -> set[str] | None:
+    try:
+        hosts, _f, _e, _m = discover(default_config())
+    except UserError:
+        return None
+    return {host.alias for host in hosts}
+
+
+def folio_status_payload() -> dict[str, Any]:
+    data = load_folio_config()
+    states = {plugin_id: _plugin_state(plugin_id) for plugin_id in FOLIO_PLUGIN_IDS}
+    wanted: list[str] = []
+    if data["enabled"]:
+        if data["shares_enabled"]:
+            wanted.append(FOLIO_SHARES_ID)
+        wanted.append(FOLIO_SSH_ID)
+    installed_ok = bool(wanted) and all(
+        states[p]["installed"] and states[p]["ours"] and states[p]["permissionsOk"] for p in wanted)
+    known = _known_aliases()
+    share_count = 0
+    try:
+        share_count = len([s for s in load_shares_config().get("shares", []) if isinstance(s, dict)])
+    except UserError:
+        share_count = 0
+    live = lambda aliases: [a for a in aliases if known is None or a in known]
+    return {
+        "folioInstalled": folio_installed(),
+        "enabled": bool(data["enabled"]),
+        "sharesEnabled": bool(data["shares_enabled"]),
+        "sshMode": data["ssh_mode"],
+        "pinned": live(data["pinned"]),
+        "recent": live(data["recent"]),
+        "pluginsDir": str(folio_plugins_dir()),
+        "plugins": states,
+        "installedOk": installed_ok,
+        "hostCount": len(known) if known is not None else 0,
+        "shareCount": share_count,
+        "configPath": str(folio_config_path()),
+    }
+
+
+def command_folio_status(_args: argparse.Namespace) -> int:
+    return ok(**folio_status_payload())
+
+
+def command_folio_enable(_args: argparse.Namespace) -> int:
+    if not folio_installed():
+        raise UserError("Folio is not installed")
+    data = load_folio_config()
+    data["enabled"] = True
+    save_folio_config(data)
+    sync_folio_plugins(data)
+    return ok(**folio_status_payload())
+
+
+def command_folio_disable(_args: argparse.Namespace) -> int:
+    data = load_folio_config()
+    data["enabled"] = False
+    save_folio_config(data)
+    sync_folio_plugins(data)
+    return ok(**folio_status_payload())
+
+
+def _on_off(value: str, label: str) -> bool:
+    text = str(value or "").strip().lower()
+    if text in {"on", "true", "yes", "1"}:
+        return True
+    if text in {"off", "false", "no", "0"}:
+        return False
+    raise UserError(f"{label} must be on or off")
+
+
+def command_folio_config(args: argparse.Namespace) -> int:
+    data = load_folio_config()
+    if args.shares is not None:
+        data["shares_enabled"] = _on_off(args.shares, "--shares")
+    if args.ssh_mode is not None:
+        mode = str(args.ssh_mode).strip().lower()
+        if mode not in FOLIO_SSH_MODES:
+            raise UserError("--ssh-mode must be pinned-recent, pinned or all")
+        data["ssh_mode"] = mode
+    if args.pin:
+        alias = validate_alias(args.pin)
+        if alias not in data["pinned"]:
+            data["pinned"].append(alias)
+    if args.unpin:
+        alias = validate_alias(args.unpin)
+        data["pinned"] = [item for item in data["pinned"] if item != alias]
+    if args.recent:
+        alias = validate_alias(args.recent)
+        data["recent"] = ([alias] + [a for a in data["recent"] if a != alias])[:FOLIO_RECENT_KEEP]
+    save_folio_config(data)
+    if data.get("enabled"):
+        sync_folio_plugins(data)
+    return ok(**folio_status_payload())
+
+
+# ---- Folio JSON emitters -----------------------------------------------------
+
+def _folio_print(payload: Any, code: int = 0) -> int:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return code
+
+
+def _tilde(path: str) -> str:
+    root = str(home())
+    if path == root:
+        return "~"
+    if path.startswith(root + "/"):
+        return "~" + path[len(root):]
+    return path
+
+
+def _share_rows_local() -> list[dict[str, Any]]:
+    """Shares with mounted state, using only local checks (no subprocesses)."""
+    rows: list[dict[str, Any]] = []
+    try:
+        shares = load_shares_config().get("shares", [])
+    except UserError:
+        return rows
+    gvfs = runtime_dir() / "gvfs"
+    try:
+        gvfs_entries = os.listdir(gvfs) if gvfs.is_dir() else []
+    except OSError:
+        gvfs_entries = []
+    for share in shares:
+        if not isinstance(share, dict) or not share.get("name"):
+            continue
+        kind = str(share.get("type") or "")
+        mount_point = str(share.get("mountPoint") or "")
+        mounted = False
+        path: str | None = None
+        if kind == "sshfs":
+            mounted = bool(mount_point) and os.path.ismount(mount_point)
+            if mounted:
+                path = mount_point
+        elif kind == "smb":
+            host = str(share.get("host") or "").lower()
+            name = str(share.get("share") or "").lower()
+            gvfs_path = None
+            for entry in gvfs_entries:
+                lower = entry.lower()
+                if (lower.startswith("smb-share:") and host and f"server={host}" in lower
+                        and name and f"share={name}" in lower):
+                    mounted, gvfs_path = True, str(gvfs / entry)
+                    break
+            if not mounted and mount_point and os.path.islink(mount_point):
+                target = os.path.realpath(mount_point)
+                if "/gvfs/" in target and os.path.isdir(target):
+                    mounted, gvfs_path = True, target
+            if mounted:
+                if mount_point and os.path.isdir(mount_point):
+                    path = mount_point
+                elif gvfs_path and os.path.isdir(gvfs_path):
+                    path = gvfs_path
+        else:
+            continue
+        rows.append({"share": share, "kind": kind, "mounted": mounted, "path": path})
+    return rows
+
+
+def _share_state(name: str) -> tuple[bool, str | None]:
+    for row in _share_rows_local():
+        if str(row["share"].get("name")) == name:
+            return bool(row["mounted"]), row["path"]
+    return False, None
+
+
+def _share_item(row: dict[str, Any]) -> dict[str, Any]:
+    share = row["share"]
+    name = str(share.get("name"))
+    kind = row["kind"]
+    if kind == "smb":
+        host = str(share.get("host") or "")
+        source = f"//{host}/{share.get('share', '')}"
+        protocol = "SMB"
+    else:
+        host = str(share.get("sshAlias") or "")
+        source = f"{host}:{share.get('remotePath', '.')}"
+        protocol = "SSHFS"
+    mounted = bool(row["mounted"])
+    if mounted and row["path"]:
+        subtitle = f"Mounted · {host}"
+        open_: dict[str, Any] = {"path": row["path"]}
+        mount_label = _tilde(row["path"])
+    elif mounted:
+        subtitle = f"Mounted · {host}"
+        open_ = {"run": ["./open-share", name]}
+        mount_label = _tilde(str(share.get("mountPoint") or ""))
+    else:
+        subtitle = f"Unmounted · {host} · Click to mount"
+        open_ = {"run": ["./open-share", name]}
+        mount_label = "Not mounted"
+    return {
+        "id": f"{kind}:{name}",
+        "name": name,
+        "icon": "drive",
+        "subtitle": subtitle,
+        "details": [["Protocol", protocol], ["Source", source], ["Mount", mount_label]],
+        "open": open_,
+    }
+
+
+def _ssh_hosts() -> list[Host]:
+    try:
+        hosts, _f, _e, _m = discover(default_config())
+    except UserError:
+        return []
+    return hosts
+
+
+def _mounted_sftp_aliases() -> set[str]:
+    """SSH aliases with a live gvfs sftp mount (local folder listing only)."""
+    gvfs = runtime_dir() / "gvfs"
+    found: set[str] = set()
+    try:
+        entries = os.listdir(gvfs) if gvfs.is_dir() else []
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.startswith("sftp:"):
+            continue
+        for part in entry[5:].split(","):
+            if part.startswith("host="):
+                found.add(part[5:].lower())
+    return found
+
+
+def ssh_selection(hosts: list[Host], data: dict[str, Any]) -> tuple[list[tuple[Host, str]], int]:
+    """Sidebar hosts as [(host, tag)] plus how many hosts are hidden."""
+    aliases = [host.alias for host in hosts]
+    by_alias = {host.alias: host for host in hosts}
+    pinned_set = set(data.get("pinned", []))
+    pinned = [alias for alias in aliases if alias in pinned_set]
+    recent_order = [alias for alias in data.get("recent", []) if alias in by_alias]
+    mounted = _mounted_sftp_aliases()
+    # Hosts opened from Folio appear as live sftp mounts; count them as recent.
+    for alias in aliases:
+        if alias.lower() in mounted and alias not in recent_order:
+            recent_order.append(alias)
+    recent_set = set(recent_order)
+    mode = data.get("ssh_mode", "pinned-recent")
+    shown: list[tuple[Host, str]] = []
+    if mode == "all":
+        for alias in aliases:
+            tag = "Pinned" if alias in pinned_set else ("Recent" if alias in recent_set else "")
+            shown.append((by_alias[alias], tag))
+    elif mode == "pinned":
+        shown = [(by_alias[alias], "Pinned") for alias in pinned]
+    else:
+        shown = [(by_alias[alias], "Pinned") for alias in pinned]
+        if pinned:
+            cap = FOLIO_SIDEBAR_CAP
+            fill = recent_order + [alias for alias in aliases if alias not in recent_set]
+        else:
+            cap = FOLIO_NO_PINS_CAP
+            fill = recent_order if recent_order else aliases
+        for alias in fill:
+            if len(shown) >= cap:
+                break
+            if any(host.alias == alias for host, _tag in shown):
+                continue
+            shown.append((by_alias[alias], "Recent" if alias in recent_set else ""))
+    hidden = max(0, len(aliases) - len(shown))
+    return shown, hidden
+
+
+def _host_item(host: Host, tag: str) -> dict[str, Any]:
+    hostname = str(host.options.get("hostname") or host.alias)
+    user = str(host.options.get("user") or "")
+    port = str(host.options.get("port") or "22")
+    target = f"{user}@{hostname}" if user else hostname
+    return {
+        "id": f"ssh:{host.alias}",
+        "name": host.alias,
+        "icon": "peer",
+        "subtitle": f"{tag} · {target}" if tag else target,
+        "details": [["User", user or "(default)"], ["Host", hostname], ["Port", port]],
+        "open": {"mount": sftp_uri(host)},
+    }
+
+
+def folio_all_hosts_items() -> list[dict[str, Any]]:
+    data = load_folio_config()
+    pinned = set(data.get("pinned", []))
+    recent = set(data.get("recent", []))
+    return [_host_item(h, "Pinned" if h.alias in pinned else ("Recent" if h.alias in recent else ""))
+            for h in _ssh_hosts()]
+
+
+def folio_shares_output() -> dict[str, Any]:
+    data = load_folio_config()
+    items: list[dict[str, Any]] = []
+    if data.get("shares_enabled", True):
+        rows = _share_rows_local()
+        rows.sort(key=lambda row: 0 if row["mounted"] else 1)
+        items = [_share_item(row) for row in rows]
+    return {"items": items}
+
+
+def folio_ssh_output() -> dict[str, Any]:
+    data = load_folio_config()
+    shown, _hidden = ssh_selection(_ssh_hosts(), data)
+    return {"items": [_host_item(host, tag) for host, tag in shown]}
+
+
+def command_folio_shares(_args: argparse.Namespace) -> int:
+    try:
+        return _folio_print(folio_shares_output())
+    except (UserError, OSError):
+        return _folio_print({"items": []})
+
+
+def command_folio_ssh(_args: argparse.Namespace) -> int:
+    try:
+        return _folio_print(folio_ssh_output())
+    except (UserError, OSError):
+        return _folio_print({"items": []})
+
+
+def command_folio_all_hosts(_args: argparse.Namespace) -> int:
+    """Every SSH host as Folio JSON (for the All SSH Hosts view / debugging)."""
+    try:
+        return _folio_print({"items": folio_all_hosts_items()})
+    except (UserError, OSError):
+        return _folio_print({"items": []})
+
+
+def command_folio_open_share(args: argparse.Namespace) -> int:
+    name = str(args.name or "")
+    try:
+        name = validate_name(name)
+        share = find_share(name)
+        mounted, path = _share_state(name)
+        if not mounted:
+            try:
+                toggle_share(share, True, tool_status())
+            except UserError as exc:
+                record_share_error(name, str(exc))
+                raise
+            data = load_shares_config()
+            stored = find_share(name, data["shares"])
+            stored["enabled"] = True
+            save_shares_config(data)
+            clear_share_error(name)
+            mounted, path = _share_state(name)
+        if mounted and not path:
+            mount_point = str(share.get("mountPoint") or "")
+            if mount_point and os.path.isdir(mount_point):
+                path = mount_point
+        if not mounted or not path:
+            raise UserError(f"Host unreachable: {name} could not be mounted.")
+        return _folio_print({"path": path})
+    except UserError as exc:
+        message = str(exc)
+        lower = message.lower()
+        if "timed out" in lower or "timeout" in lower or "didn't answer" in lower:
+            message = f"Host unreachable: {name} didn't answer within 8 seconds."
+        return _folio_print({"error": message}, 1)
+    except OSError as exc:
+        return _folio_print({"error": f"Could not open {name}: {exc.strerror or exc}"}, 1)
+
+
+def _gio_exists(uri: str) -> bool:
+    result = run_cmd(["timeout", "8", "gio", "info", "--", uri], timeout=10)
+    return result.returncode == 0
+
+
+def _unique_child(folder_uri: str, filename: str) -> str:
+    """Keep the name, or use name (2).ext, name (3).ext… so nothing is overwritten."""
+    base = folder_uri.rstrip("/")
+    if not _gio_exists(f"{base}/{quote(filename, safe='')}"):
+        return filename
+    stem, ext = os.path.splitext(filename)
+    if not stem:
+        stem, ext = filename, ""
+    for n in range(2, 1000):
+        candidate = f"{stem} ({n}){ext}"
+        if not _gio_exists(f"{base}/{quote(candidate, safe='')}"):
+            return candidate
+    raise UserError("could not find a free name")
+
+
+def _local_uri(path: str) -> str:
+    return "file://" + quote(os.path.abspath(path), safe="/")
+
+
+def _copy_checked(argv: list[str], timeout: float = 3600) -> None:
+    result = run_cmd(argv, timeout=timeout)
+    if result.returncode != 0:
+        raise UserError(_first_line(result.stderr or result.stdout) or "copy failed")
+
+
+def _copy_into(folder_uri: str, sources: list[str]) -> int:
+    count = 0
+    for source in sources:
+        source = str(source)
+        if not source:
+            continue
+        clean = source.rstrip("/") or "/"
+        filename = os.path.basename(clean)
+        if not filename or filename in {".", ".."}:
+            raise UserError("invalid file name")
+        local = source if os.path.isabs(source) else os.path.join(".", source)
+        target_name = _unique_child(folder_uri, filename)
+        dest = f"{folder_uri.rstrip('/')}/{quote(target_name, safe='')}"
+        if os.path.isdir(local) and not os.path.islink(local):
+            _copy_checked(["gio", "mkdir", "-p", "--", dest], timeout=30)
+            for root_dir, dirs, files in os.walk(local):
+                rel = os.path.relpath(root_dir, local)
+                for sub in sorted(dirs):
+                    sub_rel = os.path.normpath(os.path.join(rel, sub))
+                    _copy_checked(["gio", "mkdir", "-p", "--", dest + "/" + quote(sub_rel, safe="/")],
+                                  timeout=30)
+                for fname in sorted(files):
+                    file_rel = os.path.normpath(os.path.join(rel, fname))
+                    _copy_checked(["gio", "copy", "--", os.path.join(root_dir, fname),
+                                   dest + "/" + quote(file_rel, safe="/")])
+        else:
+            _copy_checked(["gio", "copy", "--", local, dest])
+        count += 1
+    return count
+
+
+def _upload_to_share(name: str, sources: list[str]) -> str:
+    share = find_share(name)
+    mounted, path = _share_state(name)
+    if not mounted or not path:
+        try:
+            toggle_share(share, True, tool_status())
+        except UserError as exc:
+            record_share_error(name, str(exc))
+            lower = str(exc).lower()
+            if "timed out" in lower or "timeout" in lower:
+                raise UserError(f"Host unreachable: {name} didn't answer within 8 seconds.") from exc
+            raise
+        clear_share_error(name)
+        mounted, path = _share_state(name)
+        if mounted and not path:
+            mount_point = str(share.get("mountPoint") or "")
+            if mount_point and os.path.isdir(mount_point):
+                path = mount_point
+    if not mounted or not path:
+        raise UserError(f"Host unreachable: {name} could not be mounted.")
+    _copy_into(_local_uri(path), sources)
+    return name
+
+
+def _upload_to_host(alias: str, sources: list[str]) -> str:
+    alias = validate_alias(alias)
+    match = next((host for host in _ssh_hosts() if host.alias == alias), None)
+    if match is None:
+        raise UserError(f"unknown SSH host: {alias}")
+    uri = sftp_uri(match)
+    mounted = run_cmd(["timeout", "15", "gio", "mount", "--", uri], timeout=17)
+    err = (mounted.stderr or mounted.stdout or "").strip()
+    if mounted.returncode != 0 and "already mounted" not in err.lower():
+        if mounted.returncode == 124 or "timed out" in err.lower():
+            raise UserError(f"Host unreachable: {alias} didn't answer.")
+        raise UserError(_first_line(err) or f"could not connect to {alias}")
+    local_root = gvfs_local_path(uri)
+    home_local = remote_home_local_path(match, local_root) or local_root
+    if not home_local:
+        raise UserError(f"could not find the home folder on {alias}")
+    uploads = os.path.join(home_local, "uploads")
+    result = run_cmd(["gio", "mkdir", "-p", "--", _local_uri(uploads)], timeout=30)
+    if result.returncode != 0 and not os.path.isdir(uploads):
+        raise UserError(_first_line(result.stderr or result.stdout)
+                        or f"could not create ~/uploads on {alias}")
+    _copy_into(_local_uri(uploads), sources)
+    record_recent_host(alias)
+    return f"{alias}:~/uploads"
+
+
+def command_folio_upload(args: argparse.Namespace) -> int:
+    target = os.environ.get("FOLIO_TARGET", "")
+    sources = [str(p) for p in (args.paths or []) if str(p)]
+    try:
+        if not sources:
+            raise UserError("nothing selected to upload")
+        kind, _sep, ident = target.partition(":")
+        if kind in {"smb", "sshfs"} and ident:
+            where = _upload_to_share(ident, sources)
+        elif kind == "ssh" and ident:
+            where = _upload_to_host(ident, sources)
+        else:
+            raise UserError("no upload target selected")
+        noun = "file" if len(sources) == 1 else "files"
+        return _folio_print({"notice": f"Uploaded {len(sources)} {noun} to {where}"})
+    except UserError as exc:
+        return _folio_print({"error": str(exc)}, 1)
+    except OSError as exc:
+        return _folio_print({"error": f"Upload failed: {exc.strerror or exc}"}, 1)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="group", required=True)
@@ -2279,6 +3139,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     tools = sub.add_parser("tools", help="which helper tools are installed, plus setup commands")
     tools.set_defaults(handler=command_tools, command="tools")
+
+    folio = sub.add_parser("folio", help="Folio file manager sidebar integration")
+    folio_sub = folio.add_subparsers(dest="action", required=True)
+    folio_status = folio_sub.add_parser("status", help="Folio integration settings and plugin state")
+    folio_status.set_defaults(handler=command_folio_status, command="folio-status")
+    folio_enable = folio_sub.add_parser("enable", help="install the Folio sidebar plugins")
+    folio_enable.set_defaults(handler=command_folio_enable, command="folio-enable")
+    folio_disable = folio_sub.add_parser("disable", help="remove the Folio sidebar plugins")
+    folio_disable.set_defaults(handler=command_folio_disable, command="folio-disable")
+    folio_config = folio_sub.add_parser("config", help="change Folio integration settings, pins and recents")
+    folio_config.add_argument("--shares", help="show SMB/SSHFS shares in Folio: on or off")
+    folio_config.add_argument("--ssh-mode", help="pinned-recent, pinned or all")
+    folio_config.add_argument("--pin", help="pin an SSH host for Folio")
+    folio_config.add_argument("--unpin", help="unpin an SSH host")
+    folio_config.add_argument("--recent", help="record an SSH host as recently opened")
+    folio_config.set_defaults(handler=command_folio_config, command="folio-config")
+    folio_shares = folio_sub.add_parser("shares", help="Folio JSON for the Remote Shares section")
+    folio_shares.set_defaults(handler=command_folio_shares, command="folio-shares")
+    folio_ssh = folio_sub.add_parser("ssh", help="Folio JSON for the SSH Hosts section")
+    folio_ssh.set_defaults(handler=command_folio_ssh, command="folio-ssh")
+    folio_open = folio_sub.add_parser("open-share", help="mount a share and print its folder for Folio")
+    folio_open.add_argument("name")
+    folio_open.set_defaults(handler=command_folio_open_share, command="folio-open-share")
+    folio_all = folio_sub.add_parser("all-hosts", help="Folio JSON for the All SSH Hosts view")
+    folio_all.set_defaults(handler=command_folio_all_hosts, command="folio-all-hosts")
+    folio_upload = folio_sub.add_parser("upload", help="copy files to the Folio target (FOLIO_TARGET)")
+    folio_upload.add_argument("paths", nargs="*")
+    folio_upload.set_defaults(handler=command_folio_upload, command="folio-upload")
 
     version = sub.add_parser("version", help="print the helper version")
     version.set_defaults(handler=lambda _args: ok(version=VERSION), command="version")

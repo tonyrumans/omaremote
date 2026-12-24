@@ -124,6 +124,22 @@ SMB passwords are only accepted over stdin (`--password-stdin`, one line) or fro
 
 Tests: `python3 -m unittest discover -s tests -v`.
 
+## Folio integration (optional)
+
+OmaRemote can show your shares and SSH hosts in the sidebar of the Folio file manager. It is off by default.
+
+```bash
+omaremote folio status
+omaremote folio enable
+omaremote folio disable
+omaremote folio config --shares on|off
+omaremote folio config --ssh-mode pinned-recent|pinned|all
+omaremote folio config --pin ALIAS
+omaremote folio config --unpin ALIAS
+```
+
+Enabling installs `~/.local/share/folio/plugins/omaremote/` (**Remote Shares**) and `~/.local/share/folio/plugins/omaremote-ssh/` (**SSH Hosts**). Press F5 in Folio to reload plugins. Right-click files and choose **Share → Upload To** to copy them to a share or to `~/uploads` on an SSH host. Folio draws sidebar plugin rows with an icon and name; the mounted/unmounted and pinned/recent details appear in Folio's list view and details column. In the capped SSH modes the All SSH Hosts view lists the same hosts as the sidebar, because a Folio view shows its plugin's items. Settings and pins live in `~/.config/omaremote/folio.json`.
+
 ## Remove
 
 Toggle shares off in the panel first (unmounts sshfs / `gio mount -u`), then:

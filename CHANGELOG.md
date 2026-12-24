@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 (2026-12-24)
+
+Optional Folio file manager integration, plus small hardening fixes.
+
+- **Folio sidebar sections.** `omaremote folio enable` installs two Folio plugins under `~/.local/share/folio/plugins/`: `omaremote/` adds a **Remote Shares** section (SMB and SSHFS shares; a mounted share opens its mount folder, an unmounted share is mounted first) and `omaremote-ssh/` adds an **SSH Hosts** section (hosts from `~/.ssh/config`, opened over SFTP). `omaremote folio disable` removes only those folders. The integration is off until turned on.
+- **Popup controls.** SSH host rows get a pin star (and a **Pin to Folio** / **Unpin from Folio** menu entry) while the integration is on. A quiet **Folio · On** / **Folio · Off** button in the footer opens **Settings → Integrations**, with the master switch, plugin install status, **SMB shares in Folio**, and **SSH hosts in Folio** (`Pinned + Recent (max 8)` by default, `Pinned only`, `All hosts`). When Folio is not installed the settings sheet shows one muted row.
+- **Pins and recents** are stored in `~/.config/omaremote/folio.json` (mode 0600). With no pinned hosts, the six most recent (or first six) hosts are shown. The **All SSH Hosts** view row at the end of the SSH Hosts section is the overflow row.
+- **Share → Upload To.** Right-click files in Folio to copy them to a mounted share (an unmounted share is mounted first) or to `~/uploads` on an SSH host. Existing names are never overwritten; `name (2).ext` is used instead. Files are passed as separate arguments, never through a shell.
+- **Plugin file safety.** Plugin folders and commands are created 0700 and data files 0600, owned by you; symlinked Folio plugin folders, plugin files and `folio.json` are refused. A plugin folder that OmaRemote did not create is never overwritten or removed.
+- **Polls are local only.** Folio polls read config files, `~/.ssh/config`, the mount table and the gvfs folder listing; no network probes.
+- Remembered mount errors no longer make `shares toggle ... on` or `mount-all` fail when the state folder is a symlink.
+- SMB hosts must be a hostname, an IPv4 address or a bracketed IPv6 address; `@`, `/`, `?`, `#` and similar characters are rejected.
+- A symlinked `~/mnt` is refused, and private files are refused when their parent folder is a symlink.
+- Closing the popup also clears the password kept on the running job.
+
 ## 0.2.1 (2026-12-23)
 
 Security hardening.

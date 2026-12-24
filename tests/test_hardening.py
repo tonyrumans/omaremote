@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Security hardening tests for OmaRemote 0.2.1.
+"""Security hardening tests for OmaRemote 0.3.0.
 
 Run with the rest of the suite: python3 -m unittest discover -s tests -v
 """

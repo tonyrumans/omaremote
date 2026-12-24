@@ -8,7 +8,7 @@ import qs.Commons
 import qs.Ui
 import "Model.js" as Model
 
-// OmaRemote 0.2.0 — redesigned popup.
+// OmaRemote 0.3.0 — redesigned popup with optional Folio sidebar integration.
 // Shares tab · SSH Hosts tab · in-popup Add/Edit sheets · inline error,
 // one-time setup and empty states · bar pill states.
 Panel {
@@ -114,6 +114,81 @@ Panel {
   property string hUser: ""
   property string hIdentity: "~/.ssh/id_ed25519"
   property bool hGenerate: false
+
+  // ---- Folio integration (checked once each time the popup opens) ----
+  property bool folioInstalled: false
+  property bool folioEnabled: false
+  property bool folioSharesEnabled: true
+  property string folioSshMode: "pinned-recent"
+  property var folioPinned: []
+  property bool folioInstalledOk: false
+  property string folioPluginPath: "~/.local/share/folio/plugins/omaremote/"
+  property int folioHostCount: 0
+  property int folioShareCount: 0
+  property string folioError: ""
+  readonly property bool folioBusy: currentJob !== null && String(currentJob.kind).indexOf("folio") === 0
+  readonly property bool showPinStars: folioInstalled && folioEnabled
+
+  function isPinned(host) {
+    if (!host || !host.alias) return false
+    return folioPinned.indexOf(String(host.alias)) !== -1
+  }
+
+  function applyFolio(result) {
+    if (!result || result.ok === false) {
+      folioError = String(result && result.error || "Could not read Folio settings")
+      return
+    }
+    folioError = ""
+    folioInstalled = !!result.folioInstalled
+    folioEnabled = !!result.enabled
+    folioSharesEnabled = result.sharesEnabled !== false
+    folioSshMode = String(result.sshMode || "pinned-recent")
+    folioPinned = result.pinned instanceof Array ? result.pinned.map(String) : []
+    folioInstalledOk = !!result.installedOk
+    folioHostCount = Number(result.hostCount || 0)
+    folioShareCount = Number(result.shareCount || 0)
+    var dir = String(result.pluginsDir || "")
+    if (dir !== "") {
+      if (home !== "" && dir.indexOf(home) === 0) dir = "~" + dir.slice(home.length)
+      folioPluginPath = dir + "/omaremote/"
+    }
+  }
+
+  function refreshFolio() {
+    if (folioProc.running) return
+    folioProc.command = helperCommand(["folio", "status"])
+    folioProc.running = true
+  }
+
+  function openSettings() {
+    menuKey = ""
+    confirmKey = ""
+    folioError = ""
+    view = "settings"
+    refreshFolio()
+    Qt.callLater(function() { if (settingsFlick) settingsFlick.contentY = 0 })
+  }
+
+  function setFolioEnabled(on) {
+    enqueue({ kind: "folio", refresh: false, args: ["folio", on ? "enable" : "disable"] })
+  }
+
+  function setFolioShares(on) {
+    enqueue({ kind: "folio", refresh: false, args: ["folio", "config", "--shares", on ? "on" : "off"] })
+  }
+
+  function setFolioSshMode(mode) {
+    if (mode === folioSshMode) return
+    enqueue({ kind: "folio", refresh: false, args: ["folio", "config", "--ssh-mode", String(mode)] })
+  }
+
+  function togglePin(host) {
+    if (!host || !host.alias) return
+    var alias = String(host.alias)
+    enqueue({ kind: "folio", refresh: false,
+              args: ["folio", "config", isPinned(host) ? "--unpin" : "--pin", alias] })
+  }
 
   readonly property int mountedCount: Model.mountedCount(shares)
   readonly property int errorCount: Model.errorCount(shares)
@@ -297,6 +372,8 @@ Panel {
       } else {
         globalError = message
       }
+    } else if (job.kind === "folio") {
+      root.applyFolio(result)
     } else if (job.kind === "pubkey") {
       if (good) flash(job.key, "Public key copied")
       else globalError = message
@@ -762,6 +839,7 @@ Panel {
       view = "list"
       if (loaded) tab = defaultTab()
       refresh()
+      refreshFolio()
       Qt.callLater(root.focusList)
     } else {
       if (view !== "list") closeSheet()
@@ -771,10 +849,17 @@ Panel {
         if (job && job.stdin !== undefined) job.stdin = ""
         return job
       })
+      // Also forget the running job's password (already handed to the helper
+      // over stdin, but not kept in the popup afterwards).
+      if (currentJob && currentJob.stdin !== undefined) currentJob.stdin = ""
+      pendingStdin = ""
     }
   }
 
-  Component.onCompleted: refresh()
+  Component.onCompleted: {
+    refresh()
+    refreshFolio()
+  }
 
   IpcHandler {
     target: root.ipcTarget
@@ -839,6 +924,21 @@ Panel {
       actionProc.gotExit = true
       actionProc.maybeFinish()
     }
+  }
+
+  Process {
+    id: folioProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          root.applyFolio(JSON.parse(String(text || "{}")))
+        } catch (error) {
+          root.folioError = "Could not read Folio settings"
+        }
+      }
+    }
+    stderr: StdioCollector { waitForEnd: true }
   }
 
   Process {
@@ -1883,6 +1983,7 @@ Panel {
                   readonly property bool menuOpen: root.menuKey === key
                   readonly property bool confirming: root.confirmKey === key
                   readonly property bool flashing: root.flashKey === key
+                  readonly property bool pinned: root.isPinned(host)
                   width: hostColumn.width
                   implicitHeight: hcol.implicitHeight + Style.space(24)
                   radius: 8
@@ -1928,6 +2029,14 @@ Panel {
                           font.pixelSize: root.fsSmall
                         }
                       }
+                      IconBtn {
+                        visible: root.showPinStars
+                        icon: hcard.pinned ? "★" : "☆"
+                        tone: hcard.pinned ? root.cAmberText : root.cFaint
+                        tip: hcard.pinned ? "Unpin from Folio" : "Pin to Folio"
+                        enabled: !root.folioBusy
+                        onClicked: root.togglePin(hcard.host)
+                      }
                       Btn {
                         icon: "󰆍"
                         label: "Terminal"
@@ -1949,6 +2058,12 @@ Panel {
                       spacing: Style.space(4)
                       MenuAction { icon: "󰉌"; label: "Open files"; tip: "Files over SFTP (Ctrl+Enter)"; onClicked: root.browseHost(hcard.host) }
                       MenuAction { icon: "󰌆"; label: "Copy public key"; tip: "Ctrl+K"; onClicked: root.copyKey(hcard.host) }
+                      MenuAction {
+                        visible: root.showPinStars
+                        icon: hcard.pinned ? "★" : "☆"
+                        label: hcard.pinned ? "Unpin from Folio" : "Pin to Folio"
+                        onClicked: { root.menuKey = ""; root.togglePin(hcard.host) }
+                      }
                       MenuAction { visible: !!hcard.host.managed; icon: "󰏫"; label: "Edit"; tip: "Shift+Enter"; onClicked: root.openHostSheet(hcard.host) }
                       MenuAction { visible: !!hcard.host.managed; icon: "󰩹"; label: "Remove"; textColor: root.cRedText; onClicked: root.confirmKey = hcard.key }
                       TextLine {
@@ -1995,6 +2110,26 @@ Panel {
             text: root.tab === 0 ? Model.footerStatus(root.shares) : Model.plural(root.hosts.length, "host")
             color: root.tab === 0 && root.errorCount > 0 ? root.cRedText : root.cSub
             font.pixelSize: root.fsSmall
+          }
+          Btn {
+            id: folioFooterBtn
+            visible: root.tab === 1 || root.tab === 0
+            icon: "󰒓"
+            kind: "outline"
+            label: !root.folioInstalled ? "Folio" : (root.folioEnabled ? "Folio · On" : "Folio · Off")
+            tip: "Settings → Integrations"
+            onClicked: root.openSettings()
+            Rectangle {
+              visible: root.folioInstalled
+              width: Style.space(6)
+              height: width
+              radius: width / 2
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(6)
+              anchors.top: parent.top
+              anchors.topMargin: Style.space(5)
+              color: root.folioEnabled ? root.cGreen : root.cFaint
+            }
           }
           Btn {
             visible: root.tab === 0 && Model.canMountCount(root.shares) > 0
@@ -2362,6 +2497,314 @@ Panel {
               spinning: shareSheet.saving
               enabled: !shareSheet.saving
               onClicked: root.saveShare()
+            }
+          }
+        }
+
+
+        // ============================================ settings → integrations
+        ColumnLayout {
+          id: settingsSheet
+          visible: root.view === "settings"
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          spacing: Style.space(12)
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(10)
+            IconBtn { icon: "󰁍"; tip: "Back (Esc)"; onClicked: root.closeSheet() }
+            ColumnLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(2)
+              TextLine {
+                Layout.fillWidth: true
+                text: "Settings"
+                font.pixelSize: root.fsTitle
+                font.weight: Font.Bold
+              }
+              TextLine {
+                Layout.fillWidth: true
+                text: "Integrations"
+                color: root.cSub
+                font.pixelSize: root.fsSmall
+              }
+            }
+            TextLine {
+              text: "Esc back"
+              color: root.cFaint
+              font.pixelSize: root.fsCaption
+            }
+          }
+
+          Flickable {
+            id: settingsFlick
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.maximumHeight: root.maxSheetHeight
+            contentWidth: width
+            contentHeight: settingsCard.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            Rectangle {
+              id: settingsCard
+              width: settingsFlick.width
+              implicitHeight: settingsCol.implicitHeight + Style.space(28)
+              radius: 8
+              color: root.cCard
+              border.width: 1
+              border.color: root.cBorder
+
+              ColumnLayout {
+                id: settingsCol
+                x: Style.space(14)
+                y: Style.space(14)
+                width: parent.width - Style.space(28)
+                spacing: Style.space(12)
+
+                TextLine {
+                  text: "FILE MANAGER"
+                  color: root.cFaint
+                  font.pixelSize: root.fsCaption
+                  font.weight: Font.DemiBold
+                  font.letterSpacing: 0.8
+                }
+
+                // Folio not installed: one muted row, toggle disabled.
+                RowLayout {
+                  visible: !root.folioInstalled
+                  Layout.fillWidth: true
+                  spacing: Style.space(10)
+                  opacity: 0.6
+                  ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(3)
+                    TextLine {
+                      Layout.fillWidth: true
+                      text: "Folio sidebar integration"
+                      color: root.cSub
+                      font.weight: Font.Medium
+                    }
+                    TextLine {
+                      Layout.fillWidth: true
+                      text: "Folio not installed — install Folio to browse remotes in its sidebar"
+                      color: root.cFaint
+                      font.pixelSize: root.fsSmall
+                      wrapMode: Text.WordWrap
+                    }
+                  }
+                  ToggleSwitch {
+                    checked: false
+                    interactive: false
+                    enabled: false
+                    cursorRing: false
+                    trackHeight: Style.space(22)
+                    foreground: root.foreground
+                    accent: root.cGreen
+                    Accessible.name: "Folio sidebar integration (Folio not installed)"
+                  }
+                }
+
+                RowLayout {
+                  visible: root.folioInstalled
+                  Layout.fillWidth: true
+                  spacing: Style.space(10)
+                  ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(3)
+                    TextLine {
+                      Layout.fillWidth: true
+                      text: "Folio sidebar integration"
+                      font.weight: Font.Medium
+                    }
+                    TextLine {
+                      Layout.fillWidth: true
+                      text: "Show remotes in Folio's sidebar"
+                      color: root.cSub
+                      font.pixelSize: root.fsSmall
+                    }
+                  }
+                  ToggleSwitch {
+                    checked: root.folioEnabled
+                    interactive: !root.folioBusy
+                    enabled: !root.folioBusy
+                    cursorRing: false
+                    trackHeight: Style.space(22)
+                    foreground: root.foreground
+                    accent: root.cGreen
+                    Accessible.name: "Folio sidebar integration"
+                    onToggled: root.setFolioEnabled(!root.folioEnabled)
+                  }
+                }
+
+                RowLayout {
+                  visible: root.folioInstalled && root.folioEnabled
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+                  Rectangle {
+                    implicitWidth: Style.space(7)
+                    implicitHeight: Style.space(7)
+                    radius: width / 2
+                    color: root.folioInstalledOk ? root.cGreen : root.cAmber
+                  }
+                  TextLine {
+                    text: root.folioInstalledOk ? "Installed" : "Needs attention"
+                    color: root.folioInstalledOk ? root.cGreenText : root.cAmberText
+                    font.pixelSize: root.fsSmall
+                  }
+                  TextLine {
+                    Layout.fillWidth: true
+                    text: root.folioPluginPath
+                    color: root.cFaint
+                    font.pixelSize: root.fsSmall
+                  }
+                }
+
+                Rectangle {
+                  visible: root.folioInstalled && root.folioEnabled
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: 1
+                  color: root.cBorder
+                }
+
+                RowLayout {
+                  visible: root.folioInstalled && root.folioEnabled
+                  Layout.fillWidth: true
+                  spacing: Style.space(10)
+                  ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(3)
+                    TextLine {
+                      Layout.fillWidth: true
+                      text: "SMB shares in Folio"
+                      font.weight: Font.Medium
+                    }
+                    TextLine {
+                      Layout.fillWidth: true
+                      text: "Remote Shares section · " + Model.plural(root.folioShareCount, "share")
+                      color: root.cSub
+                      font.pixelSize: root.fsSmall
+                    }
+                  }
+                  ToggleSwitch {
+                    checked: root.folioSharesEnabled
+                    interactive: !root.folioBusy
+                    enabled: !root.folioBusy
+                    cursorRing: false
+                    trackHeight: Style.space(22)
+                    foreground: root.foreground
+                    accent: root.cGreen
+                    Accessible.name: "SMB shares in Folio"
+                    onToggled: root.setFolioShares(!root.folioSharesEnabled)
+                  }
+                }
+
+                ColumnLayout {
+                  visible: root.folioInstalled && root.folioEnabled
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+                  TextLine {
+                    Layout.fillWidth: true
+                    text: "SSH hosts in Folio"
+                    font.weight: Font.Medium
+                  }
+                  TextLine {
+                    Layout.fillWidth: true
+                    text: "SSH Hosts section · " + root.folioHostCount + " hosts in ~/.ssh/config"
+                    color: root.cSub
+                    font.pixelSize: root.fsSmall
+                  }
+                  Repeater {
+                    model: [
+                      { mode: "pinned-recent", label: "Pinned + Recent (max 8)", recommended: true },
+                      { mode: "pinned", label: "Pinned only", recommended: false },
+                      { mode: "all", label: "All hosts", recommended: false }
+                    ]
+                    delegate: Rectangle {
+                      id: modeRow
+                      required property var modelData
+                      readonly property bool isOn: root.folioSshMode === modelData.mode
+                      Layout.fillWidth: true
+                      implicitHeight: Style.space(32)
+                      radius: 6
+                      color: modeRow.isOn ? root.cButton : (modeMouse.containsMouse ? root.alpha(root.cButton, 0.5) : "transparent")
+                      border.width: 1
+                      border.color: modeRow.isOn ? root.cBorderStrong : "transparent"
+                      Accessible.role: Accessible.RadioButton
+                      Accessible.name: modeRow.modelData.label
+                      Accessible.checked: modeRow.isOn
+                      RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: Style.space(10)
+                        anchors.rightMargin: Style.space(10)
+                        spacing: Style.space(8)
+                        Rectangle {
+                          implicitWidth: Style.space(14)
+                          implicitHeight: Style.space(14)
+                          radius: width / 2
+                          color: "transparent"
+                          border.width: modeRow.isOn ? Style.space(4) : 1
+                          border.color: modeRow.isOn ? root.cAccent : root.cBorderStrong
+                        }
+                        TextLine {
+                          Layout.fillWidth: true
+                          text: modeRow.modelData.label
+                          font.pixelSize: root.fsSmall
+                        }
+                        Chip {
+                          visible: !!modeRow.modelData.recommended
+                          label: "Recommended"
+                          tone: root.cAccent
+                          tinted: true
+                        }
+                      }
+                      MouseArea {
+                        id: modeMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.setFolioSshMode(modeRow.modelData.mode)
+                      }
+                    }
+                  }
+                }
+
+                TextLine {
+                  visible: root.folioError !== ""
+                  Layout.fillWidth: true
+                  text: root.folioError
+                  color: root.cRedText
+                  font.pixelSize: root.fsSmall
+                  wrapMode: Text.WordWrap
+                }
+
+                ColumnLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(3)
+                  TextLine {
+                    visible: root.folioInstalled && root.folioEnabled
+                    Layout.fillWidth: true
+                    text: "Press F5 in Folio to reload immediately"
+                    color: root.cFaint
+                    font.pixelSize: root.fsCaption
+                  }
+                  TextLine {
+                    visible: root.folioInstalled && root.folioEnabled
+                    Layout.fillWidth: true
+                    text: "Pin hosts with the star on each SSH host row"
+                    color: root.cFaint
+                    font.pixelSize: root.fsCaption
+                  }
+                  TextLine {
+                    visible: !root.folioInstalled
+                    Layout.fillWidth: true
+                    text: "OmaRemote works the same without Folio"
+                    color: root.cFaint
+                    font.pixelSize: root.fsCaption
+                  }
+                }
+              }
             }
           }
         }
