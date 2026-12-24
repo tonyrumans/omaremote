@@ -1048,7 +1048,7 @@ Panel {
       textFormat: Text.PlainText
       color: root.lastUsedPillText
       font.family: root.fontFamily
-      font.pixelSize: 9.5
+      font.pixelSize: 10
       font.weight: Font.DemiBold
     }
   }
@@ -1816,7 +1816,7 @@ Panel {
                   implicitHeight: cardCol.implicitHeight + Style.space(24)
                   radius: 8
                   color: lastUsed ? root.lastUsedFill : root.cCard
-                  border.width: lastUsed ? 1.5 : 1
+                  border.width: lastUsed ? 2 : 1
                   border.color: lastUsed ? root.lastUsedBorder
                     : selected ? root.alpha(root.cAccent, 0.75)
                     : (share.mounted ? root.alpha(root.cGreen, 0.45)
@@ -2075,7 +2075,7 @@ Panel {
                   implicitHeight: hcol.implicitHeight + Style.space(24)
                   radius: 8
                   color: lastUsed ? root.lastUsedFill : root.cCard
-                  border.width: lastUsed ? 1.5 : 1
+                  border.width: lastUsed ? 2 : 1
                   border.color: lastUsed ? root.lastUsedBorder
                     : (selected ? root.alpha(root.cAccent, 0.75) : root.cBorder)
                   LastUsedPill { visible: hcard.lastUsed }
