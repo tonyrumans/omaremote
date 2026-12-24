@@ -1798,9 +1798,7 @@ Panel {
                   Rectangle {
                   id: card
                   anchors.bottom: parent.bottom
-                  required property int index
-                  required property var modelData
-                  readonly property var share: modelData
+                  readonly property var share: cardSlot.modelData
                   readonly property string key: root.shareKey(share)
                   readonly property bool selected: root.selectedIndex === index
                   readonly property bool cardBusy: root.isBusyShare(share)
@@ -1826,7 +1824,7 @@ Panel {
                   LastUsedPill { visible: card.lastUsed }
                   Behavior on border.color { ColorAnimation { duration: root.motion(150) } }
 
-                  HoverHandler { onHoveredChanged: if (hovered) root.select(card.index) }
+                  HoverHandler { onHoveredChanged: if (hovered) root.select(cardSlot.index) }
 
                   Column {
                     id: cardCol
@@ -2065,9 +2063,7 @@ Panel {
                   Rectangle {
                   id: hcard
                   anchors.bottom: parent.bottom
-                  required property int index
-                  required property var modelData
-                  readonly property var host: modelData
+                  readonly property var host: hcardSlot.modelData
                   readonly property string key: root.hostKey(host)
                   readonly property bool selected: root.selectedIndex === index
                   readonly property bool menuOpen: root.menuKey === key
@@ -2085,7 +2081,7 @@ Panel {
                   LastUsedPill { visible: hcard.lastUsed }
                   Behavior on border.color { ColorAnimation { duration: root.motion(150) } }
 
-                  HoverHandler { onHoveredChanged: if (hovered) root.select(hcard.index) }
+                  HoverHandler { onHoveredChanged: if (hovered) root.select(hcardSlot.index) }
 
                   Column {
                     id: hcol
