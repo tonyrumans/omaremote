@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Security hardening tests for OmaRemote 0.3.0.
+"""Security hardening tests for OmaRemote 0.4.0.
 
 Run with the rest of the suite: python3 -m unittest discover -s tests -v
 """
@@ -359,7 +359,7 @@ class GioStdinTests(HardeningCase):
 
     def test_user_and_domain_in_uri_password_only(self):
         argv, stdin = self.m.smb_mount_command(self.share, "devuser", "WORKGROUP", SECRET)
-        self.assertEqual(argv, ["timeout", "8", "gio", "mount", "smb://WORKGROUP;devuser@nas.local/projects"])
+        self.assertEqual(argv, ["timeout", "8", "gio", "mount", "--", "smb://WORKGROUP;devuser@nas.local/projects"])
         self.assertEqual(stdin, SECRET + "\n")
 
     def test_user_without_domain_prepends_empty_domain_line(self):
@@ -369,7 +369,7 @@ class GioStdinTests(HardeningCase):
 
     def test_no_user_is_anonymous_without_stdin(self):
         argv, stdin = self.m.smb_mount_command(self.share, "", "", None)
-        self.assertEqual(argv, ["timeout", "8", "gio", "mount", "--anonymous", "smb://nas.local/projects"])
+        self.assertEqual(argv, ["timeout", "8", "gio", "mount", "--anonymous", "--", "smb://nas.local/projects"])
         self.assertIsNone(stdin)
 
     def test_special_characters_quoted_in_uri(self):

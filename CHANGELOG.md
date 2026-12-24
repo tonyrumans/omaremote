@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 (2026-12-24)
+
+Same-host links, a "Last used" marker, and small hardening fixes.
+
+- **Same host across sections.** Rows that point at the same machine are linked by exact local targets: SSH `HostName` (or the alias when none is set), SSHFS alias resolved the same way, SMB host, and local Tailscale peers (`DNSName`, `HostName`, unique short name, Tailscale IPs). No DNS lookups, pings or network probes, and no fuzzy matching. Rows stay separate. Linked Folio items get `badge` and `group` fields and a `Same host as` details row; `same-host.json` (mode 0600) maps Tailnet peers to groups for a Folio sidebar change.
+- **Last used.** The most recently opened remote is stored in `~/.config/omaremote/folio.json`. The popup shows a static perched **Last used** pill and a blue border on that card. Folio items get `"lastUsed": true`.
+- **Settings.** **Highlight same host across sections** and **Show "Last used" badge & highlight** in **Settings → Integrations**, both on by default and independent. `omaremote folio config --same-host-badges on|off` and `--last-used-highlight on|off`. Keys with the same names under `[plugins.omaremote]` in `~/.config/folio/folio.conf` override them for Folio's sidebar only.
+- SSH aliases read from `~/.ssh/config` are percent-encoded in `sftp://` URIs, and aliases that are not plain tokens are left out of Folio's SSH lists. SSH `Port` values are used only when they are 1 to 65535.
+- Uploads create local destination files with `O_CREAT|O_EXCL|O_NOFOLLOW` and never follow symbolic links.
+- Turning the Folio integration off removes only the files OmaRemote wrote; other files in those plugin folders are kept.
+- Stored share names are checked again before they are listed in Folio, and `gio mount` / `gio info` calls pass `--` before the URI.
+- QML moved to `src-0-4-0/` so it reloads without restarting the shell.
+
 ## 0.3.0 (2026-12-24)
 
 Optional Folio file manager integration, plus small hardening fixes.

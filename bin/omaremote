@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import errno
 import glob
 import json
@@ -22,7 +23,7 @@ from typing import Any, Iterator
 from urllib.parse import quote
 
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 WILDCARD_CHARS = "*?!["
 DISPLAY_KEYS = {"hostname", "user", "port", "proxyjump", "identityfile"}
 ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -990,11 +991,12 @@ def smb_mount_command(share: dict[str, Any], username: str, domain: str,
     The user is always placed in the URI, so gio never asks for User.
     """
     argv = ["timeout", "8", "gio", "mount"]
+    tail_sep = "--"
     if not username:
         argv.append("--anonymous")
-        argv.append(smb_uri(share, username="", domain=""))
+        argv.extend([tail_sep, smb_uri(share, username="", domain="")])
         return argv, None
-    argv.append(smb_uri(share, username=username, domain=domain))
+    argv.extend([tail_sep, smb_uri(share, username=username, domain=domain)])
     if not password:
         return argv, None
     lines = []
@@ -1190,7 +1192,7 @@ def unlink_smb_mount(share: dict[str, Any]) -> None:
 def toggle_smb(share: dict[str, Any], turn_on: bool) -> None:
     uri = smb_uri(share)
     if not turn_on:
-        run_cmd(["timeout", "8", "gio", "mount", "-u", uri], timeout=10)
+        run_cmd(["timeout", "8", "gio", "mount", "-u", "--", uri], timeout=10)
         unlink_smb_mount(share)
         return
 
@@ -1443,9 +1445,11 @@ def command_hosts_pubkey(args: argparse.Namespace) -> int:
 
 def sftp_uri(host: Host) -> str:
     """sftp URI using the SSH alias so ~/.ssh/config IdentityFile applies."""
-    alias = host.alias
+    # Percent-encode the alias so characters that are special in a URI
+    # (@, /, ?, #, %, :) cannot change which host the URI names.
+    alias = quote(host.alias, safe="")
     user = str(host.options.get("user") or "")
-    port = str(host.options.get("port") or "")
+    port = valid_ssh_port(host.options.get("port")) or ""
     netloc = alias
     if user:
         netloc = f"{quote(user, safe='')}@{netloc}"
@@ -1455,7 +1459,7 @@ def sftp_uri(host: Host) -> str:
 
 
 def gvfs_local_path(uri: str) -> str | None:
-    info = run_cmd(["timeout", "3", "gio", "info", uri], timeout=4)
+    info = run_cmd(["timeout", "3", "gio", "info", "--", uri], timeout=4)
     for line in (info.stdout or "").splitlines():
         stripped = line.strip()
         if stripped.lower().startswith("local path:"):
@@ -1546,7 +1550,7 @@ def command_hosts_files(args: argparse.Namespace) -> int:
     if match is None:
         raise UserError(f"unknown Host alias: {alias}")
     uri = sftp_uri(match)
-    mounted = run_cmd(["timeout", "8", "gio", "mount", uri], timeout=10)
+    mounted = run_cmd(["timeout", "8", "gio", "mount", "--", uri], timeout=10)
     err = (mounted.stderr or mounted.stdout or "").strip()
     lower = err.lower()
     already = any(
@@ -1568,6 +1572,7 @@ def command_hosts_files(args: argparse.Namespace) -> int:
     open_uri = home_uri or uri
     launch_files(open_uri, open_local)
     record_recent_host(alias)
+    record_last_used("ssh", alias)
     return ok(opened=open_local or open_uri, uri=open_uri, alias=alias)
 
 
@@ -1920,6 +1925,7 @@ def command_shares_open(args: argparse.Namespace) -> int:
     if probe.returncode != 0:
         raise UserError("mount point is not available. Enable the share first.")
     launch_files(mount_point)
+    record_last_used("share", str(share.get("name") or ""))
     return ok(opened=mount_point)
 
 
@@ -2218,6 +2224,10 @@ def command_status(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 FOLIO_MARKER = ".omaremote-plugin"
+PLUGIN_OWNED_FILES = {
+    "omaremote": (FOLIO_MARKER, "manifest.json", "shares", "open-share", "upload", "used", "same-host.json"),
+    "omaremote-ssh": (FOLIO_MARKER, "manifest.json", "hosts", "upload", "used", "same-host.json"),
+}
 FOLIO_SHARES_ID = "omaremote"
 FOLIO_SSH_ID = "omaremote-ssh"
 FOLIO_PLUGIN_IDS = (FOLIO_SHARES_ID, FOLIO_SSH_ID)
@@ -2231,6 +2241,9 @@ FOLIO_DEFAULTS: dict[str, Any] = {
     "ssh_mode": "pinned-recent",
     "pinned": [],
     "recent": [],
+    "same_host_badges": True,
+    "last_used_highlight": True,
+    "last_used": None,
 }
 
 
@@ -2383,6 +2396,21 @@ def load_folio_config() -> dict[str, Any]:
                 if isinstance(value, str) and ALIAS_RE.match(value) and value not in clean:
                     clean.append(value)
         data[key] = clean
+    data["same_host_badges"] = bool(stored.get("same_host_badges", True))
+    data["last_used_highlight"] = bool(stored.get("last_used_highlight", True))
+    last = stored.get("last_used")
+    data["last_used"] = None
+    if isinstance(last, dict):
+        kind = last.get("kind")
+        ident = last.get("id")
+        if isinstance(ident, str) and (
+            (kind == "ssh" and _alias_ok(ident)) or (kind == "share" and NAME_RE.match(ident))
+        ):
+            try:
+                ts = int(last.get("ts") or 0)
+            except (TypeError, ValueError):
+                ts = 0
+            data["last_used"] = {"kind": kind, "id": ident, "ts": ts}
     return data
 
 
@@ -2394,7 +2422,13 @@ def save_folio_config(data: dict[str, Any]) -> None:
         "ssh_mode": data.get("ssh_mode", "pinned-recent"),
         "pinned": list(data.get("pinned", [])),
         "recent": list(data.get("recent", []))[:FOLIO_RECENT_KEEP],
+        "same_host_badges": bool(data.get("same_host_badges", True)),
+        "last_used_highlight": bool(data.get("last_used_highlight", True)),
     }
+    last = data.get("last_used")
+    if isinstance(last, dict):
+        payload["last_used"] = {"kind": last.get("kind"), "id": last.get("id"),
+                               "ts": int(last.get("ts") or 0)}
     atomic_write(folio_config_path(), json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
                  mode=0o600)
 
@@ -2495,14 +2529,20 @@ def _remove_plugin(plugin_id: str) -> bool:
         raise UserError(f"refusing to remove {folder}: not a real folder")
     if st.st_uid != os.getuid() or not _read_marker(folder):
         return False
-    entries = os.listdir(folder)
-    for entry in entries:
-        est = _lstat(folder / entry)
-        if est is not None and stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
-            raise UserError(f"unexpected folder inside {folder}; not removing")
-    for entry in entries:
-        os.unlink(folder / entry)
-    os.rmdir(folder)
+    # Only files OmaRemote writes are removed; anything the user added stays,
+    # and the folder is kept when it is not empty afterwards.
+    for entry in PLUGIN_OWNED_FILES.get(plugin_id, ()):
+        path = folder / entry
+        est = _lstat(path)
+        if est is None:
+            continue
+        if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+            continue
+        os.unlink(path)
+    try:
+        os.rmdir(folder)
+    except OSError:
+        return False
     return True
 
 
@@ -2521,10 +2561,13 @@ def sync_folio_plugins(data: dict[str, Any]) -> None:
             "shares": ["shares"],
             "open-share": ["open-share"],
             "upload": ["upload"],
+            "used": ["used"],
         })
     else:
         _remove_plugin(FOLIO_SHARES_ID)
-    _install_plugin(plugins, FOLIO_SSH_ID, _ssh_manifest(), {"hosts": ["ssh"], "upload": ["upload"]})
+    _install_plugin(plugins, FOLIO_SSH_ID, _ssh_manifest(), {"hosts": ["ssh"], "upload": ["upload"],
+                                                          "used": ["used"]})
+    sync_same_host_file(data, None)
 
 
 def _known_aliases() -> set[str] | None:
@@ -2565,6 +2608,10 @@ def folio_status_payload() -> dict[str, Any]:
         "hostCount": len(known) if known is not None else 0,
         "shareCount": share_count,
         "configPath": str(folio_config_path()),
+        "sameHostBadges": bool(data.get("same_host_badges", True)),
+        "lastUsedHighlight": bool(data.get("last_used_highlight", True)),
+        "lastUsed": data.get("last_used"),
+        "folioConfOverrides": _folio_conf_overrides(),
     }
 
 
@@ -2618,6 +2665,10 @@ def command_folio_config(args: argparse.Namespace) -> int:
     if args.recent:
         alias = validate_alias(args.recent)
         data["recent"] = ([alias] + [a for a in data["recent"] if a != alias])[:FOLIO_RECENT_KEEP]
+    if args.same_host_badges is not None:
+        data["same_host_badges"] = _on_off(args.same_host_badges, "--same-host-badges")
+    if args.last_used_highlight is not None:
+        data["last_used_highlight"] = _on_off(args.last_used_highlight, "--last-used-highlight")
     save_folio_config(data)
     if data.get("enabled"):
         sync_folio_plugins(data)
@@ -2655,6 +2706,8 @@ def _share_rows_local() -> list[dict[str, Any]]:
         gvfs_entries = []
     for share in shares:
         if not isinstance(share, dict) or not share.get("name"):
+            continue
+        if not NAME_RE.match(str(share.get("name"))) or len(str(share.get("name"))) > 64:
             continue
         kind = str(share.get("type") or "")
         mount_point = str(share.get("mountPoint") or "")
@@ -2736,7 +2789,8 @@ def _ssh_hosts() -> list[Host]:
         hosts, _f, _e, _m = discover(default_config())
     except UserError:
         return []
-    return hosts
+    # Aliases that are not plain tokens (or start with "-") are skipped.
+    return [host for host in hosts if _alias_ok(host.alias)]
 
 
 def _mounted_sftp_aliases() -> set[str]:
@@ -2814,24 +2868,46 @@ def folio_all_hosts_items() -> list[dict[str, Any]]:
     data = load_folio_config()
     pinned = set(data.get("pinned", []))
     recent = set(data.get("recent", []))
-    return [_host_item(h, "Pinned" if h.alias in pinned else ("Recent" if h.alias in recent else ""))
-            for h in _ssh_hosts()]
+    pairs = [(h, "Pinned" if h.alias in pinned else ("Recent" if h.alias in recent else ""))
+             for h in _ssh_hosts()]
+    return _decorate_hosts(pairs, data)
 
 
 def folio_shares_output() -> dict[str, Any]:
     data = load_folio_config()
     items: list[dict[str, Any]] = []
+    flags = folio_display_flags(data, for_folio=True)
+    links = None
     if data.get("shares_enabled", True):
         rows = _share_rows_local()
         rows.sort(key=lambda row: 0 if row["mounted"] else 1)
-        items = [_share_item(row) for row in rows]
+        if flags["same_host_badges"]:
+            links = compute_same_host()
+        for row in rows:
+            item = _share_item(row)
+            name = str(row["share"].get("name"))
+            _decorate_item(item, f"share:{name}", "share", name, data, flags, links)
+            items.append(item)
+    sync_same_host_file(data, links)
     return {"items": items}
+
+
+def _decorate_hosts(pairs: list[tuple[Host, str]], data: dict[str, Any]) -> list[dict[str, Any]]:
+    flags = folio_display_flags(data, for_folio=True)
+    links = compute_same_host() if flags["same_host_badges"] else None
+    items = []
+    for host, tag in pairs:
+        item = _host_item(host, tag)
+        _decorate_item(item, f"ssh:{host.alias}", "ssh", host.alias, data, flags, links)
+        items.append(item)
+    sync_same_host_file(data, links)
+    return items
 
 
 def folio_ssh_output() -> dict[str, Any]:
     data = load_folio_config()
     shown, _hidden = ssh_selection(_ssh_hosts(), data)
-    return {"items": [_host_item(host, tag) for host, tag in shown]}
+    return {"items": _decorate_hosts(shown, data)}
 
 
 def command_folio_shares(_args: argparse.Namespace) -> int:
@@ -2880,6 +2956,7 @@ def command_folio_open_share(args: argparse.Namespace) -> int:
                 path = mount_point
         if not mounted or not path:
             raise UserError(f"Host unreachable: {name} could not be mounted.")
+        record_last_used("share", name)
         return _folio_print({"path": path})
     except UserError as exc:
         message = str(exc)
@@ -2891,38 +2968,126 @@ def command_folio_open_share(args: argparse.Namespace) -> int:
         return _folio_print({"error": f"Could not open {name}: {exc.strerror or exc}"}, 1)
 
 
-def _gio_exists(uri: str) -> bool:
-    result = run_cmd(["timeout", "8", "gio", "info", "--", uri], timeout=10)
-    return result.returncode == 0
-
-
-def _unique_child(folder_uri: str, filename: str) -> str:
-    """Keep the name, or use name (2).ext, name (3).ext… so nothing is overwritten."""
-    base = folder_uri.rstrip("/")
-    if not _gio_exists(f"{base}/{quote(filename, safe='')}"):
-        return filename
-    stem, ext = os.path.splitext(filename)
-    if not stem:
-        stem, ext = filename, ""
-    for n in range(2, 1000):
-        candidate = f"{stem} ({n}){ext}"
-        if not _gio_exists(f"{base}/{quote(candidate, safe='')}"):
-            return candidate
-    raise UserError("could not find a free name")
-
-
 def _local_uri(path: str) -> str:
     return "file://" + quote(os.path.abspath(path), safe="/")
 
 
-def _copy_checked(argv: list[str], timeout: float = 3600) -> None:
-    result = run_cmd(argv, timeout=timeout)
-    if result.returncode != 0:
-        raise UserError(_first_line(result.stderr or result.stdout) or "copy failed")
+def _lexists(path: str) -> bool:
+    """True when anything (including a symlink) exists at path."""
+    return _lstat(Path(path)) is not None
 
 
-def _copy_into(folder_uri: str, sources: list[str]) -> int:
+def _numbered(filename: str, n: int) -> str:
+    stem, ext = os.path.splitext(filename)
+    if not stem:
+        stem, ext = filename, ""
+    return f"{stem} ({n}){ext}"
+
+
+def _open_new_file(folder: str, filename: str) -> tuple[int, str]:
+    """Create a new file in folder without overwriting or following symlinks.
+
+    The name is claimed with O_CREAT|O_EXCL|O_NOFOLLOW, so a file that appears
+    between the name check and the create (or a symlink planted there) makes
+    the create fail and the next free "name (n).ext" is tried instead.
+    """
+    for n in range(1, 1000):
+        candidate = filename if n == 1 else _numbered(filename, n)
+        path = os.path.join(folder, candidate)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                continue
+            raise UserError(f"could not create {candidate}: {exc.strerror or exc}") from exc
+        return fd, candidate
+    raise UserError("could not find a free name")
+
+
+def _make_new_dir(folder: str, dirname: str) -> str:
+    """Create a new folder in folder; an existing name gets "name (n)"."""
+    for n in range(1, 1000):
+        candidate = dirname if n == 1 else f"{dirname} ({n})"
+        path = os.path.join(folder, candidate)
+        try:
+            os.mkdir(path, 0o700)
+            return path
+        except FileExistsError:
+            continue
+    raise UserError("could not find a free name")
+
+
+def _ensure_real_dir(path: str) -> None:
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    st = _lstat(Path(path))
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        raise UserError(f"not a folder: {os.path.basename(path)}")
+
+
+def _copy_file_local(source: str, folder: str, filename: str) -> bool:
+    """Copy one regular file. Symlinks and special files are skipped."""
+    st = _lstat(Path(source))
+    if st is None or not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        src_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(src_fd).st_mode):
+            return False
+        dst_fd, _name = _open_new_file(folder, filename)
+        try:
+            while True:
+                chunk = os.read(src_fd, 1 << 20)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(dst_fd, view)
+                    view = view[written:]
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+    return True
+
+
+def _copy_tree_local(source: str, dest: str) -> None:
+    """Copy a folder tree. Symbolic links inside it are not followed or copied."""
+    for root_dir, dirs, files in os.walk(source, followlinks=False):
+        rel = os.path.relpath(root_dir, source)
+        target_dir = dest if rel == "." else os.path.join(dest, rel)
+        kept = []
+        for sub in sorted(dirs):
+            if os.path.islink(os.path.join(root_dir, sub)):
+                continue
+            _ensure_real_dir(os.path.join(target_dir, sub))
+            kept.append(sub)
+        dirs[:] = kept
+        for fname in sorted(files):
+            _copy_file_local(os.path.join(root_dir, fname), target_dir, fname)
+
+
+def _copy_into(folder: str, sources: list[str]) -> int:
+    """Copy sources into a local folder (a mount point or a gvfs folder).
+
+    Never overwrites: an existing name gets "name (2).ext". Files are created
+    with O_CREAT|O_EXCL|O_NOFOLLOW. Symbolic links are not followed: a selected
+    symlink is skipped, and symlinks inside a selected folder are skipped.
+    """
+    folder = os.path.abspath(folder)
+    st = _lstat(Path(folder))
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        raise UserError("upload folder is not available")
     count = 0
+    skipped = 0
     for source in sources:
         source = str(source)
         if not source:
@@ -2931,24 +3096,24 @@ def _copy_into(folder_uri: str, sources: list[str]) -> int:
         filename = os.path.basename(clean)
         if not filename or filename in {".", ".."}:
             raise UserError("invalid file name")
-        local = source if os.path.isabs(source) else os.path.join(".", source)
-        target_name = _unique_child(folder_uri, filename)
-        dest = f"{folder_uri.rstrip('/')}/{quote(target_name, safe='')}"
-        if os.path.isdir(local) and not os.path.islink(local):
-            _copy_checked(["gio", "mkdir", "-p", "--", dest], timeout=30)
-            for root_dir, dirs, files in os.walk(local):
-                rel = os.path.relpath(root_dir, local)
-                for sub in sorted(dirs):
-                    sub_rel = os.path.normpath(os.path.join(rel, sub))
-                    _copy_checked(["gio", "mkdir", "-p", "--", dest + "/" + quote(sub_rel, safe="/")],
-                                  timeout=30)
-                for fname in sorted(files):
-                    file_rel = os.path.normpath(os.path.join(rel, fname))
-                    _copy_checked(["gio", "copy", "--", os.path.join(root_dir, fname),
-                                   dest + "/" + quote(file_rel, safe="/")])
+        local = source if os.path.isabs(source) else os.path.abspath(os.path.join(".", source))
+        sst = _lstat(Path(local))
+        if sst is None:
+            raise UserError(f"not found: {filename}")
+        if stat.S_ISLNK(sst.st_mode):
+            skipped += 1
+            continue
+        if stat.S_ISDIR(sst.st_mode):
+            dest = _make_new_dir(folder, filename)
+            _copy_tree_local(local, dest)
+            count += 1
+        elif stat.S_ISREG(sst.st_mode):
+            if _copy_file_local(local, folder, filename):
+                count += 1
         else:
-            _copy_checked(["gio", "copy", "--", local, dest])
-        count += 1
+            skipped += 1
+    if count == 0 and skipped:
+        raise UserError("nothing uploaded: symbolic links are not followed")
     return count
 
 
@@ -2972,7 +3137,8 @@ def _upload_to_share(name: str, sources: list[str]) -> str:
                 path = mount_point
     if not mounted or not path:
         raise UserError(f"Host unreachable: {name} could not be mounted.")
-    _copy_into(_local_uri(path), sources)
+    _copy_into(path, sources)
+    record_last_used("share", name)
     return name
 
 
@@ -2994,11 +3160,17 @@ def _upload_to_host(alias: str, sources: list[str]) -> str:
         raise UserError(f"could not find the home folder on {alias}")
     uploads = os.path.join(home_local, "uploads")
     result = run_cmd(["gio", "mkdir", "-p", "--", _local_uri(uploads)], timeout=30)
+    if not os.path.isdir(uploads) and not os.path.islink(uploads):
+        try:
+            os.mkdir(uploads, 0o700)
+        except OSError:
+            pass
     if result.returncode != 0 and not os.path.isdir(uploads):
         raise UserError(_first_line(result.stderr or result.stdout)
                         or f"could not create ~/uploads on {alias}")
-    _copy_into(_local_uri(uploads), sources)
+    _copy_into(uploads, sources)
     record_recent_host(alias)
+    record_last_used("ssh", alias)
     return f"{alias}:~/uploads"
 
 
@@ -3021,6 +3193,386 @@ def command_folio_upload(args: argparse.Namespace) -> int:
         return _folio_print({"error": str(exc)}, 1)
     except OSError as exc:
         return _folio_print({"error": f"Upload failed: {exc.strerror or exc}"}, 1)
+
+
+# ---------------------------------------------------------------------------
+# 0.4.0: same-host links, "Last used", and display toggles.
+#
+# Same-host matching is local only. Each row gets a normalized target built
+# from local config: an SSH host's HostName (its alias when no HostName is
+# set), an SSHFS share's alias resolved the same way, an SMB share's host, and
+# optionally the peers listed by the local "tailscale status --json" (a local
+# socket call). Two rows are linked only when their targets are exactly equal,
+# or when a target equals one of a peer's names or Tailscale IPs. Nothing is
+# resolved, pinged or probed, and similar names are never matched.
+# Rows are never merged, hidden or reordered; a link is only extra data on the
+# item (badge, group, and a "Same host as" details row for Folio as shipped).
+# ---------------------------------------------------------------------------
+
+SAME_HOST_TONES = ("cyan", "amber", "violet", "green")
+SAME_HOST_FILE = "same-host.json"
+TAILSCALE_TIMEOUT = 2.0
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+
+
+def plain_label(value: Any, limit: int = 64) -> str:
+    """Plain-text label: control characters, newlines and bidi marks removed."""
+    text = _CONTROL_RE.sub("", str(value or ""))
+    text = " ".join(text.split())
+    return text[:limit]
+
+
+def normalize_target(value: Any) -> str:
+    """Lower-case a host, strip whitespace, a trailing dot and IPv6 brackets."""
+    text = str(value or "").strip().lower().rstrip(".")
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip().rstrip(".")
+    if not text or any(ch.isspace() for ch in text) or _CONTROL_RE.search(text):
+        return ""
+    return text
+
+
+def valid_ssh_port(value: Any) -> str | None:
+    """Port as 1-5 ASCII digits in 1..65535, else None."""
+    text = str(value or "").strip()
+    if not re.fullmatch(r"[0-9]{1,5}", text):
+        return None
+    number = int(text)
+    return text if 1 <= number <= 65535 else None
+
+
+def _alias_ok(alias: str) -> bool:
+    return bool(ALIAS_RE.match(alias)) and len(alias) <= 64
+
+
+def _ssh_host_map() -> dict[str, Host]:
+    try:
+        hosts, _f, _e, _m = discover(default_config())
+    except UserError:
+        return {}
+    return {host.alias: host for host in hosts}
+
+
+def _ssh_target(alias: str, hosts: dict[str, Host]) -> str:
+    host = hosts.get(alias)
+    if host is not None and host.options.get("hostname"):
+        return normalize_target(host.options.get("hostname"))
+    return normalize_target(alias)
+
+
+def tailscale_peers() -> list[dict[str, Any]]:
+    """Peers from the local tailscale daemon. Empty when unavailable (fail open)."""
+    try:
+        binary = resolve_bin("tailscale")
+    except UserError:
+        return []
+    try:
+        result = run_cmd([binary, "status", "--json"], timeout=TAILSCALE_TIMEOUT)
+    except Exception:  # noqa: BLE001 - optional data; never break a poll
+        return []
+    if result.returncode != 0:
+        return []
+    try:
+        data = json.loads(result.stdout or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw_peers: list[Any] = []
+    peers = data.get("Peer")
+    if isinstance(peers, dict):
+        raw_peers = list(peers.values())
+    elif isinstance(peers, list):
+        raw_peers = peers
+    if isinstance(data.get("Self"), dict):
+        raw_peers.append(data["Self"])
+    out: list[dict[str, Any]] = []
+    for peer in raw_peers:
+        if not isinstance(peer, dict):
+            continue
+        dns = normalize_target(peer.get("DNSName"))
+        hostname = plain_label(peer.get("HostName"))
+        ips = [normalize_target(ip) for ip in (peer.get("TailscaleIPs") or [])
+               if isinstance(ip, str)]
+        if not dns and not hostname:
+            continue
+        out.append({
+            "dns": dns,
+            "short": dns.split(".", 1)[0] if dns else "",
+            "hostname": normalize_target(hostname),
+            "display": hostname or (dns.split(".", 1)[0] if dns else ""),
+            "ips": [ip for ip in ips if ip],
+        })
+    return out
+
+
+class _Union:
+    def __init__(self) -> None:
+        self.parent: dict[str, str] = {}
+
+    def find(self, key: str) -> str:
+        self.parent.setdefault(key, key)
+        while self.parent[key] != key:
+            self.parent[key] = self.parent[self.parent[key]]
+            key = self.parent[key]
+        return key
+
+    def union(self, a: str, b: str) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+
+
+def compute_same_host(peers: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Group Tailnet peers, shares and SSH hosts that point at the same machine.
+
+    Returns {"entries": {entry_key: {"group", "label", "tone", "sections"}},
+             "peers": {tailnet key: {...}}} where entry keys are
+    "share:<name>" and "ssh:<alias>".
+    """
+    if peers is None:
+        peers = tailscale_peers()
+    hosts = _ssh_host_map()
+    entries: list[dict[str, Any]] = []  # rows that can be linked
+    for alias, host in hosts.items():
+        entries.append({"key": f"ssh:{alias}", "section": "SSH", "name": alias,
+                        "target": _ssh_target(alias, hosts)})
+    try:
+        shares = load_shares_config().get("shares", [])
+    except UserError:
+        shares = []
+    for share in shares:
+        if not isinstance(share, dict):
+            continue
+        name = str(share.get("name") or "")
+        if not NAME_RE.match(name):
+            continue
+        kind = str(share.get("type") or "")
+        if kind == "smb":
+            target = normalize_target(share.get("host"))
+            label = plain_label(share.get("host"))
+        elif kind == "sshfs":
+            alias = str(share.get("sshAlias") or "")
+            target = _ssh_target(alias, hosts)
+            label = plain_label(alias)
+        else:
+            continue
+        entries.append({"key": f"share:{name}", "section": "Shares", "name": name,
+                        "target": target, "hostLabel": label})
+
+    # Peer identifier -> peer index. Short names only when unique.
+    short_counts: dict[str, int] = {}
+    for peer in peers:
+        if peer["short"]:
+            short_counts[peer["short"]] = short_counts.get(peer["short"], 0) + 1
+    ident_owner: dict[str, set[int]] = {}
+    for index, peer in enumerate(peers):
+        idents = set(peer["ips"])
+        if peer["dns"]:
+            idents.add(peer["dns"])
+        if peer["hostname"]:
+            idents.add(peer["hostname"])
+        if peer["short"] and short_counts.get(peer["short"]) == 1:
+            idents.add(peer["short"])
+        peer["idents"] = idents
+        for ident in idents:
+            ident_owner.setdefault(ident, set()).add(index)
+
+    uf = _Union()
+    by_target: dict[str, str] = {}
+    peer_node = lambda i: f"peer:{i}"
+    for entry in entries:
+        target = entry["target"]
+        if not target:
+            continue
+        uf.find(entry["key"])
+        if target in by_target:
+            uf.union(by_target[target], entry["key"])
+        else:
+            by_target[target] = entry["key"]
+        for index in ident_owner.get(target, ()):
+            uf.union(entry["key"], peer_node(index))
+    # Peers that share an identifier with each other are the same machine.
+    for owners in ident_owner.values():
+        owners_list = sorted(owners)
+        for other in owners_list[1:]:
+            uf.union(peer_node(owners_list[0]), peer_node(other))
+
+    members: dict[str, dict[str, list[Any]]] = {}
+    for entry in entries:
+        if not entry["target"]:
+            continue
+        members.setdefault(uf.find(entry["key"]), {"entries": [], "peers": []})["entries"].append(entry)
+    for index in range(len(peers)):
+        if peer_node(index) in uf.parent:
+            members.setdefault(uf.find(peer_node(index)), {"entries": [], "peers": []})["peers"].append(index)
+
+    groups: list[tuple[str, dict[str, list[Any]]]] = []
+    for root, group in members.items():
+        sections = {e["section"] for e in group["entries"]}
+        if group["peers"]:
+            sections.add("Tailnet")
+        if len(sections) < 2:
+            continue
+        if group["peers"]:
+            label = peers[group["peers"][0]]["display"]
+        else:
+            ssh = [e for e in group["entries"] if e["section"] == "SSH"]
+            if ssh:
+                label = ssh[0]["name"]
+            else:
+                label = group["entries"][0].get("hostLabel") or group["entries"][0]["name"]
+        group["label"] = plain_label(label)
+        group["sections"] = sections
+        groups.append((group["label"].lower(), group))
+    groups.sort(key=lambda pair: pair[0])
+
+    section_order = ("Tailnet", "Shares", "SSH")
+    result_entries: dict[str, dict[str, Any]] = {}
+    result_peers: dict[str, dict[str, Any]] = {}
+    for order, (_sort, group) in enumerate(groups):
+        tone = SAME_HOST_TONES[order % len(SAME_HOST_TONES)]
+        label = group["label"]
+        gid = f"g{order + 1}"
+        where = ", ".join(s for s in section_order if s in group["sections"])
+        info = {"group": gid, "label": label, "tone": tone, "sections": where}
+        for entry in group["entries"]:
+            result_entries[entry["key"]] = info
+        for index in group["peers"]:
+            peer = peers[index]
+            for key in [peer["dns"], peer["hostname"], *peer["ips"]]:
+                if key:
+                    result_peers.setdefault(key, {"group": gid, "label": f"= {label}", "tone": tone})
+            if peer["short"] and short_counts.get(peer["short"]) == 1:
+                result_peers.setdefault(peer["short"], {"group": gid, "label": f"= {label}",
+                                                        "tone": tone})
+    return {"entries": result_entries, "peers": result_peers}
+
+
+def _folio_conf_overrides() -> dict[str, bool]:
+    """Read [plugins.omaremote] same_host_badges / last_used_highlight from folio.conf."""
+    overrides: dict[str, bool] = {}
+    path = xdg_config_home() / "folio" / "folio.conf"
+    try:
+        raw = read_private_text(path)
+    except (UserError, OSError):
+        return overrides
+    if raw is None:
+        return overrides
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        parser.read_string(raw)
+    except configparser.Error:
+        return overrides
+    section = None
+    for name in parser.sections():
+        if name.lower() == "plugins.omaremote":
+            section = name
+            break
+    if section is None:
+        return overrides
+    for key in ("same_host_badges", "last_used_highlight"):
+        if parser.has_option(section, key):
+            try:
+                overrides[key] = _on_off(parser.get(section, key) or "", key)
+            except UserError:
+                continue
+    return overrides
+
+
+def folio_display_flags(data: dict[str, Any], for_folio: bool) -> dict[str, bool]:
+    flags = {
+        "same_host_badges": bool(data.get("same_host_badges", True)),
+        "last_used_highlight": bool(data.get("last_used_highlight", True)),
+    }
+    if for_folio:
+        flags.update(_folio_conf_overrides())
+    return flags
+
+
+def _last_used_matches(data: dict[str, Any], kind: str, ident: str) -> bool:
+    last = data.get("last_used")
+    if not isinstance(last, dict):
+        return False
+    if kind == "share":
+        return last.get("kind") == "share" and last.get("id") == ident
+    return last.get("kind") == "ssh" and last.get("id") == ident
+
+
+def record_last_used(kind: str, ident: str) -> None:
+    """Remember the most recently opened remote. Never fails the caller."""
+    try:
+        if kind not in {"ssh", "share"}:
+            return
+        if kind == "ssh" and not _alias_ok(ident):
+            return
+        if kind == "share" and not NAME_RE.match(ident):
+            return
+        data = load_folio_config()
+        data["last_used"] = {"kind": kind, "id": ident, "ts": int(time.time())}
+        save_folio_config(data)
+    except (UserError, OSError):
+        pass
+
+
+def _decorate_item(item: dict[str, Any], entry_key: str, kind: str, ident: str,
+                   data: dict[str, Any], flags: dict[str, bool],
+                   links: dict[str, Any] | None) -> None:
+    details = list(item.get("details") or [])
+    if flags["same_host_badges"] and links is not None:
+        info = links["entries"].get(entry_key)
+        if info:
+            item["badge"] = {"text": f"= {info['label']}", "tone": info["tone"]}
+            item["group"] = info["group"]
+            details.append(["Same host as", f"{info['label']} · {info['sections']}"])
+    if flags["last_used_highlight"] and _last_used_matches(data, kind, ident):
+        item["lastUsed"] = True
+        details.append(["Status", "Last used"])
+    item["details"] = details
+
+
+def _same_host_paths() -> list[Path]:
+    plugins = _folio_chain(create=False)
+    if plugins is None:
+        return []
+    found = []
+    for plugin_id in FOLIO_PLUGIN_IDS:
+        folder = plugins / plugin_id
+        st = _lstat(folder)
+        if st is not None and stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() \
+                and _read_marker(folder):
+            found.append(folder)
+    return found
+
+
+def sync_same_host_file(data: dict[str, Any], links: dict[str, Any] | None) -> None:
+    """Write same-host.json for the Tailnet rows, or remove it when off."""
+    try:
+        folders = _same_host_paths()
+        if not folders:
+            return
+        flags = folio_display_flags(data, for_folio=True)
+        write = bool(data.get("enabled")) and flags["same_host_badges"]
+        target = folders[0] / SAME_HOST_FILE
+        if not write:
+            for folder in folders:
+                remove_private_file(folder / SAME_HOST_FILE)
+            return
+        if links is None:
+            links = compute_same_host()
+        payload = {"version": 1, "peers": links["peers"]}
+        _write_plugin_file(folders[0], SAME_HOST_FILE,
+                           json.dumps(payload, indent=2, ensure_ascii=False) + "\n", 0o600)
+        for folder in folders[1:]:
+            remove_private_file(folder / SAME_HOST_FILE)
+        del target
+    except (UserError, OSError):
+        pass
+
+
+def command_folio_used(args: argparse.Namespace) -> int:
+    record_last_used(str(args.kind), str(args.ident))
+    return ok(lastUsed=load_folio_config().get("last_used"))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3154,6 +3706,13 @@ def build_parser() -> argparse.ArgumentParser:
     folio_config.add_argument("--pin", help="pin an SSH host for Folio")
     folio_config.add_argument("--unpin", help="unpin an SSH host")
     folio_config.add_argument("--recent", help="record an SSH host as recently opened")
+    folio_config.add_argument("--same-host-badges", help="highlight the same host across sections: on or off")
+    folio_config.add_argument("--last-used-highlight",
+                              help="show the Last used badge and highlight: on or off")
+    folio_used = folio_sub.add_parser("used", help="record a remote as the most recently opened")
+    folio_used.add_argument("kind", choices=["ssh", "share"])
+    folio_used.add_argument("ident")
+    folio_used.set_defaults(handler=command_folio_used, command="folio-used")
     folio_config.set_defaults(handler=command_folio_config, command="folio-config")
     folio_shares = folio_sub.add_parser("shares", help="Folio JSON for the Remote Shares section")
     folio_shares.set_defaults(handler=command_folio_shares, command="folio-shares")

@@ -136,7 +136,30 @@ omaremote folio config --shares on|off
 omaremote folio config --ssh-mode pinned-recent|pinned|all
 omaremote folio config --pin ALIAS
 omaremote folio config --unpin ALIAS
+omaremote folio config --same-host-badges on|off
+omaremote folio config --last-used-highlight on|off
+omaremote folio used ssh|share ID
 ```
+
+### Same host across sections and "Last used"
+
+OmaRemote can point out when rows in Folio's **Tailnet**, **Remote Shares** and **SSH Hosts** sections, or a share and an SSH host, lead to the same machine. Matching uses only local data: an SSH host's `HostName` from `~/.ssh/config` (its alias when no `HostName` is set), an SSHFS share's alias looked up the same way, an SMB share's host, and, when Tailscale is installed, the peers listed by the local `tailscale status --json`. Names are compared lower-cased and without a trailing dot; a Tailnet short name is used only when it is unique. Targets must match exactly: there are no DNS lookups, pings or network probes, and similar names with different targets are not linked. Rows are never merged, hidden or reordered.
+
+A group is shown only when at least two sections share a target. Its name is the Tailnet peer name if the group has one, otherwise the SSH alias, otherwise the SMB host. Colors rotate through a fixed palette (cyan, amber, violet, green). Each linked item carries `badge` (`{"text": "= <group>", "tone": "<tone>"}`) and `group`, plus a `details` row such as `["Same host as", "nas-01 · Tailnet, SSH"]`, which Folio shows in its list view and details column. OmaRemote also writes `~/.local/share/folio/plugins/omaremote/same-host.json` (mode 0600) so Folio's Tailnet rows can be linked too. Folio as shipped draws sidebar rows with an icon and name only, so the colored badges, the sibling highlight and the Tailnet badges need a small Folio sidebar change; without it nothing breaks.
+
+The most recently opened remote (a share or an SSH host opened from the OmaRemote popup, a share opened from Folio, or an upload target) is remembered as `last_used` in `~/.config/omaremote/folio.json`. The popup marks that card with a small **Last used** pill on its top border and a blue border. Folio items for it carry `"lastUsed": true` and a `["Status", "Last used"]` details row. SSH hosts that Folio opens directly over SFTP are not reported back to OmaRemote, so they become "Last used" when opened or uploaded to from OmaRemote.
+
+Both features are on by default and can be switched independently in **Settings → Integrations** or with `omaremote folio config`. If `~/.config/folio/folio.conf` contains a `[plugins.omaremote]` section with `same_host_badges` or `last_used_highlight`, that value overrides the OmaRemote setting for Folio's sidebar only:
+
+```ini
+[plugins.omaremote]
+same_host_badges = true
+last_used_highlight = true
+```
+
+### Uploads
+
+Uploads copy files into the local mount folder directly. New files are created with `O_CREAT|O_EXCL|O_NOFOLLOW`, so nothing is overwritten and a symlink placed at the destination name is never followed. Symbolic links are not followed: a selected symlink is skipped, and symlinks inside a selected folder are skipped.
 
 Enabling installs `~/.local/share/folio/plugins/omaremote/` (**Remote Shares**) and `~/.local/share/folio/plugins/omaremote-ssh/` (**SSH Hosts**). Press F5 in Folio to reload plugins. Right-click files and choose **Share → Upload To** to copy them to a share or to `~/uploads` on an SSH host. Folio draws sidebar plugin rows with an icon and name; the mounted/unmounted and pinned/recent details appear in Folio's list view and details column. In the capped SSH modes the All SSH Hosts view lists the same hosts as the sidebar, because a Folio view shows its plugin's items. Settings and pins live in `~/.config/omaremote/folio.json`.
 

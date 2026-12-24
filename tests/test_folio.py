@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for OmaRemote 0.3.0: Folio sidebar integration and small hardening fixes.
+"""Tests for OmaRemote 0.4.0: Folio sidebar integration and small hardening fixes.
 
 Run with the rest of the suite: python3 -m unittest discover -s tests -v
 """
@@ -329,26 +329,32 @@ class FolioActionTests(FolioCase):
         code, data, calls = self._upload("smb:media", [str(src)])
         self.assertEqual(code, 0, data)
         self.assertEqual(data["notice"], "Uploaded 1 file to media")
-        copies = [c for c in calls if "copy" in c]
-        self.assertEqual(len(copies), 1)
-        self.assertIn("--", copies[0])
-        self.assertTrue(copies[0][-1].endswith("/mnt/media/notes.txt"))
+        self.assertEqual((self.home / "mnt" / "media" / "notes.txt").read_text(), "hello")
+        code, status = self.run_cli("folio", "status")
+        self.assertEqual(status["lastUsed"]["kind"], "share")
+        self.assertEqual(status["lastUsed"]["id"], "media")
 
     def test_upload_never_overwrites(self):
         self.add_smb_share("media")
+        dest = self.home / "mnt" / "media"
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "notes.txt").write_text("old")
+        (dest / "notes (2).txt").write_text("old2")
         src = self.home / "notes.txt"
         src.write_text("hello")
-        code, data, calls = self._upload("smb:media", [str(src)], existing=("notes.txt", "notes%20%282%29.txt"))
-        copies = [c for c in calls if "copy" in c]
-        self.assertTrue(copies[0][-1].endswith("/notes%20%283%29.txt"), copies)
+        code, data, calls = self._upload("smb:media", [str(src)])
+        self.assertEqual(code, 0, data)
+        self.assertEqual((dest / "notes.txt").read_text(), "old")
+        self.assertEqual((dest / "notes (2).txt").read_text(), "old2")
+        self.assertEqual((dest / "notes (3).txt").read_text(), "hello")
 
-    def test_upload_file_name_with_dash_is_not_an_option(self):
+    def test_upload_file_name_with_dash_is_copied(self):
         self.add_smb_share("media")
         src = self.home / "-weird.txt"
         src.write_text("x")
         code, data, calls = self._upload("smb:media", [str(src)])
-        copies = [c for c in calls if "copy" in c]
-        self.assertTrue(os.path.isabs(copies[0][-2]))
+        self.assertEqual(code, 0, data)
+        self.assertEqual((self.home / "mnt" / "media" / "-weird.txt").read_text(), "x")
 
     def test_upload_unknown_target(self):
         code, data, calls = self._upload("", [])
@@ -430,9 +436,9 @@ class HardeningFollowUpTests(FolioCase):
             self.m.read_private_text(creds)
 
     def test_qml_clears_running_job_password(self):
-        qml = (ROOT / "src-0-3-0" / "Panel.qml").read_text()
+        qml = (ROOT / "src-0-4-0" / "Panel.qml").read_text()
         self.assertIn("currentJob.stdin = \"\"", qml)
-        self.assertIn("src-0-3-0", (ROOT / "manifest.json").read_text())
+        self.assertIn("src-0-4-0", (ROOT / "manifest.json").read_text())
 
 
 if __name__ == "__main__":
